@@ -4,5 +4,5 @@
 
 ## Language
 
-**Replace**: Substitute a Skill’s text or ZIP attachment for the typed `$SKILL_NAME`. The Skill is never executed.
+**Replace**: Substitute a Skill’s text or ZIP attachment for the typed `:SKILL_NAME`. The Skill is never executed.
 _Avoid_: Expand, invoke
