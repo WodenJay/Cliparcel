@@ -8,8 +8,15 @@ pub(crate) fn single_entry(home: &Path, name: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    let root = home.join(".agents").join("skills").join(name);
-    let mut entries = root.read_dir().ok()?;
+    // Directory names must match exactly even on case-insensitive installations.
+    let root = home
+        .join(".agents")
+        .join("skills")
+        .read_dir()
+        .ok()?
+        .filter_map(std::result::Result::ok)
+        .find(|entry| entry.file_name() == name)?;
+    let mut entries = root.path().read_dir().ok()?;
     let entry = entries.next()?.ok()?;
     (entries.next().is_none()
         && entry.file_name() == "SKILL.md"

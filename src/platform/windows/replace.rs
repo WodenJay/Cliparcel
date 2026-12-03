@@ -27,6 +27,7 @@ struct State {
     tab: Option<(String, Target, u64)>,
     lookup: Option<Lookup>,
     paste: Option<Paste>,
+    closing: bool,
 }
 
 impl State {
@@ -342,13 +343,14 @@ fn begin(window: HWND, lookup: Lookup, inline: Inline) {
         }
         return;
     }
+    let sequence = unsafe { GetClipboardSequenceNumber() };
     let paste = Paste {
         target: lookup.target,
         revision: lookup.revision,
         saved,
         current: text,
         next: Some(files),
-        sequence: unsafe { GetClipboardSequenceNumber() },
+        sequence,
         read: false,
         deadline: Instant::now() + LIMIT,
     };
@@ -358,7 +360,7 @@ fn begin(window: HWND, lookup: Lookup, inline: Inline) {
         .flat_map(|_| pair(VK_BACK))
         .chain(paste_keys())
         .collect();
-    if !active(lookup.target, lookup.revision) || !send(&inputs) {
+    if !active(lookup.target, lookup.revision) || !owned(window, sequence) || !send(&inputs) {
         STATE.with_borrow_mut(|state| state.paste.as_mut().unwrap().deadline = Instant::now());
     }
 }
@@ -391,6 +393,23 @@ fn advance(window: HWND, mut paste: Paste) -> Option<Paste> {
     None
 }
 
+// A reader may still have the clipboard open when stop is requested. Keep the
+// owner alive so the timer can restore the snapshot as soon as it is released.
+pub(super) fn can_quit() -> bool {
+    STATE.with_borrow_mut(|state| {
+        state.closing = true;
+        state.cancel();
+        state.tab = None;
+        state.lookup = None;
+        if let Some(paste) = &mut state.paste {
+            paste.deadline = Instant::now();
+            false
+        } else {
+            true
+        }
+    })
+}
+
 pub(super) fn message(window: HWND, message: u32, w: WPARAM) -> bool {
     match message {
         READY => {
@@ -418,11 +437,15 @@ pub(super) fn message(window: HWND, message: u32, w: WPARAM) -> bool {
                 let send_file = paste
                     .as_ref()
                     .is_some_and(|paste| was_file_pending && paste.next.is_none());
-                let expected = paste.as_ref().map(|paste| (paste.target, paste.revision));
+                let expected = paste
+                    .as_ref()
+                    .map(|paste| (paste.target, paste.revision, paste.sequence));
                 STATE.with_borrow_mut(|state| state.paste = paste);
                 if send_file
-                    && let Some((target, revision)) = expected
-                    && (!active(target, revision) || !send(&paste_keys()))
+                    && let Some((target, revision, sequence)) = expected
+                    && (!active(target, revision)
+                        || !owned(window, sequence)
+                        || !send(&paste_keys()))
                 {
                     STATE.with_borrow_mut(|state| {
                         state.paste.as_mut().unwrap().deadline = Instant::now()
@@ -431,6 +454,9 @@ pub(super) fn message(window: HWND, message: u32, w: WPARAM) -> bool {
             }
             if STATE.with_borrow(|state| state.lookup.is_none() && state.paste.is_none()) {
                 let _ = unsafe { KillTimer(window, TIMER) };
+                if STATE.with_borrow(|state| state.closing) {
+                    unsafe { PostQuitMessage(0) };
+                }
             }
         }
         WM_RENDERFORMAT => {

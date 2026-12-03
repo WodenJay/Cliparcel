@@ -175,7 +175,8 @@ unsafe fn message_loop() -> Result<()> {
     let mut message = MSG::default();
     loop {
         match unsafe { GetMessageW(&mut message, None, 0, 0) }.0 {
-            0 => return Ok(()),
+            0 if replace::can_quit() => return Ok(()),
+            0 => {}
             -1 => return Err(windows::core::Error::from_win32().into()),
             _ => unsafe {
                 let _ = TranslateMessage(&message);

@@ -49,7 +49,9 @@ impl Data {
     }
 
     pub(super) fn render(&mut self) -> bool {
-        if unsafe { SetClipboardData(self.format, self.handle) }.is_err() {
+        if self.handle.is_invalid()
+            || unsafe { SetClipboardData(self.format, self.handle) }.is_err()
+        {
             return false;
         }
         self.handle = HANDLE::default(); // Windows owns the object now.

@@ -22,6 +22,7 @@ struct Observations {
     tabs: usize,
     submissions: usize,
     copy_during_paste: bool,
+    snapshot_attempted: bool,
 }
 thread_local! { static OBSERVED: RefCell<Observations> = RefCell::default(); }
 
@@ -199,6 +200,19 @@ impl Receiver {
         OBSERVED.with_borrow_mut(|state| state.copy_during_paste = true);
     }
 
+    pub(super) fn seed_unrenderable_format(&self) {
+        let _lock = Open::clipboard(self.edit).unwrap();
+        put("untouched", 3);
+        unsafe {
+            let _ = SetClipboardData(unrenderable_format(), HANDLE::default());
+            IsClipboardFormatAvailable(unrenderable_format()).unwrap();
+        }
+    }
+
+    pub(super) fn snapshot_attempted(&self) -> bool {
+        OBSERVED.with_borrow(|state| state.snapshot_attempted)
+    }
+
     pub(super) fn tabs(&self) -> usize {
         OBSERVED.with_borrow(|state| state.tabs)
     }
@@ -212,6 +226,11 @@ impl Receiver {
 
 impl Drop for Receiver {
     fn drop(&mut self) {
+        if let Some(_lock) = Open::clipboard(self.edit)
+            && unsafe { GetClipboardOwner() } == Ok(self.edit)
+        {
+            let _ = unsafe { EmptyClipboard() };
+        }
         let _ = unsafe { DestroyWindow(self.window) };
     }
 }
@@ -229,6 +248,10 @@ unsafe extern "system" fn edit_proc(
     _: usize,
 ) -> LRESULT {
     unsafe {
+        if message == WM_RENDERFORMAT && w.0 == unrenderable_format() as usize {
+            OBSERVED.with_borrow_mut(|state| state.snapshot_attempted = true);
+            return LRESULT(0);
+        }
         if message == WM_KEYDOWN && w.0 == VK_TAB.0 as usize {
             OBSERVED.with_borrow_mut(|state| state.tabs += 1);
             return LRESULT(0);
@@ -296,6 +319,10 @@ fn receive(edit: HWND) -> Paste {
 
 fn number_format() -> u32 {
     unsafe { RegisterClipboardFormatW(w!("Cliparcel.Acceptance.Number")) }
+}
+
+fn unrenderable_format() -> u32 {
+    unsafe { RegisterClipboardFormatW(w!("Cliparcel.Acceptance.Unrenderable")) }
 }
 
 fn read_text() -> Option<String> {
