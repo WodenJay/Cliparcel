@@ -214,6 +214,12 @@ impl Receiver {
         }
     }
 
+    pub(super) fn configuration_failed(&self) -> bool {
+        unsafe { FindWindowW(w!("Cliparcel.Tray.Window"), w!("Cliparcel")) }.is_ok_and(
+            |hwnd| unsafe { GetPropW(hwnd, w!("Cliparcel.Acceptance.Stage")) }.0 as usize == 8,
+        )
+    }
+
     pub(super) fn snapshot_attempted(&self) -> bool {
         OBSERVED.with_borrow(|state| state.snapshot_attempted)
     }

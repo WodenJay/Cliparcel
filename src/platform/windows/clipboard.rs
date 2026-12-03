@@ -1,10 +1,9 @@
 use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::{DataExchange::*, Memory::*, Ole::*};
-
-use super::super::replace::Inline;
 
 pub(super) const TEXT: u32 = CF_UNICODETEXT.0 as u32;
 pub(super) const FILES: u32 = CF_HDROP.0 as u32;
@@ -37,19 +36,20 @@ impl Data {
         }
     }
 
-    pub(super) fn delivery(inline: Inline) -> Option<(Self, Self)> {
-        let text = Self::allocate(TEXT, &[], inline.manifest.encode_utf16().chain([0]))?;
+    pub(super) fn text(text: &str) -> Option<Self> {
+        Self::allocate(TEXT, &[], text.encode_utf16().chain([0]))
+    }
+
+    pub(super) fn files(paths: &[PathBuf]) -> Option<Self> {
         // DROPFILES: byte offset, x, y, nonclient, Unicode; then a double-NUL path list.
-        let files = Self::allocate(
+        Self::allocate(
             FILES,
             &[20, 0, 0, 0, 1],
-            inline
-                .files
+            paths
                 .iter()
                 .flat_map(|path| path.as_os_str().encode_wide().chain([0]))
                 .chain([0]),
-        )?;
-        Some((text, files))
+        )
     }
 
     pub(super) fn render(&mut self) -> bool {

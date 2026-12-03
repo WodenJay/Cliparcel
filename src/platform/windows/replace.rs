@@ -7,7 +7,10 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
 
-use super::super::{replace::Inline, trigger::Candidate};
+use super::super::{
+    replace::{Archive, Delivery, PrepareError},
+    trigger::Candidate,
+};
 
 use super::clipboard::{Clipboard, Data};
 
@@ -27,10 +30,22 @@ struct State {
     tab: Option<(String, Target, u64)>,
     lookup: Option<Lookup>,
     paste: Option<Paste>,
+    retained_archives: Vec<(Instant, Archive)>,
     closing: bool,
 }
 
 impl State {
+    fn retire(&mut self, paste: Paste) {
+        // CF_HDROP transfers paths, not contents. Keep exposed files after
+        // clipboard release so the receiver has time to open them.
+        if paste.archive_exposed
+            && let Some(archive) = paste.archive
+        {
+            self.retained_archives
+                .push((Instant::now() + LIMIT, archive));
+        }
+    }
+
     fn cancel(&mut self) {
         self.candidate.clear();
         self.revision = self.revision.wrapping_add(1);
@@ -38,7 +53,7 @@ impl State {
 }
 
 struct Lookup {
-    result: Receiver<Option<Inline>>,
+    result: Receiver<Result<Option<Delivery>, PrepareError>>,
     trigger_len: usize,
     target: Target,
     revision: u64,
@@ -50,6 +65,8 @@ struct Paste {
     saved: Vec<Data>,
     current: Data,
     next: Option<Data>,
+    archive: Option<Archive>,
+    archive_exposed: bool,
     sequence: u32,
     read: bool,
     deadline: Instant,
@@ -314,6 +331,24 @@ fn stage(n: usize) {
     let _ = n;
 }
 
+enum Failure {
+    Preparation(PrepareError),
+    ZipDispatch,
+}
+
+// Presentation seam: report only confirmed local errors, never a read timeout.
+fn report(failure: Failure) {
+    match failure {
+        Failure::Preparation(error) => {
+            if matches!(error, PrepareError::Configuration(_)) {
+                stage(8);
+            }
+            eprintln!("cliparcel: {error}");
+        }
+        Failure::ZipDispatch => eprintln!("cliparcel: Can't past .zip"),
+    }
+}
+
 fn prepare() {
     stage(1);
     let Some((name, target, revision)) = STATE.with_borrow_mut(|state| state.tab.take()) else {
@@ -325,9 +360,10 @@ fn prepare() {
     let trigger_len = name.len() + 1;
     let (sender, result) = std::sync::mpsc::channel();
     let _ = std::thread::Builder::new().spawn(move || {
-        let inline = std::env::var_os("USERPROFILE")
-            .and_then(|home| super::super::replace::prepare(&PathBuf::from(home), &name));
-        let _ = sender.send(inline);
+        let delivery = std::env::var_os("USERPROFILE").map_or(Ok(None), |home| {
+            super::super::replace::prepare(&PathBuf::from(home), &name)
+        });
+        let _ = sender.send(delivery);
     });
     STATE.with_borrow_mut(|state| {
         state.lookup = Some(Lookup {
@@ -339,27 +375,31 @@ fn prepare() {
     });
 }
 
-fn begin(window: HWND, lookup: Lookup, inline: Inline) {
-    stage(2);
-    let Some((text, files)) = Data::delivery(inline) else {
-        return;
-    };
-    let Some(lock) = Clipboard::open(window) else {
-        return;
-    };
-    stage(3);
-    let Some(mut saved) = lock.snapshot() else {
-        return;
-    };
+fn begin(window: HWND, lookup: Lookup, delivery: Delivery) -> Option<()> {
     if !active(lookup.target, lookup.revision) {
-        return;
+        return Some(());
+    }
+    stage(2);
+    let (current, next, archive) = match delivery {
+        Delivery::Inline(inline) => (
+            Data::text(&inline.manifest)?,
+            Some(Data::files(&inline.files)?),
+            None,
+        ),
+        Delivery::Zip(archive) => (Data::files(&[archive.path()])?, None, Some(archive)),
+    };
+    let lock = Clipboard::open(window)?;
+    stage(3);
+    let mut saved = lock.snapshot()?;
+    if !active(lookup.target, lookup.revision) {
+        return Some(());
     }
     stage(4);
-    if !lock.publish_delayed(text.format) {
+    if !lock.publish_delayed(current.format) {
         if unsafe { GetClipboardOwner() } == Ok(window) {
             lock.restore(&mut saved);
         }
-        return;
+        return None;
     }
     drop(lock); // Windows commits the new clipboard sequence on close.
     let sequence = unsafe { GetClipboardSequenceNumber() };
@@ -367,8 +407,10 @@ fn begin(window: HWND, lookup: Lookup, inline: Inline) {
         target: lookup.target,
         revision: lookup.revision,
         saved,
-        current: text,
-        next: Some(files),
+        current,
+        next,
+        archive,
+        archive_exposed: false,
         sequence,
         read: false,
         deadline: Instant::now() + LIMIT,
@@ -379,27 +421,26 @@ fn begin(window: HWND, lookup: Lookup, inline: Inline) {
         .chain(paste_keys())
         .collect();
     stage(5);
-    if !active(lookup.target, lookup.revision) || !owned(window, sequence) || !send(&inputs) {
-        stage(if active(lookup.target, lookup.revision) {
-            7
-        } else {
-            6
-        });
+    let is_active = active(lookup.target, lookup.revision);
+    if !is_active || !owned(window, sequence) || !send(&inputs) {
+        stage(if is_active { 7 } else { 6 });
         STATE.with_borrow_mut(|state| state.paste.as_mut().unwrap().deadline = Instant::now());
+        return (!is_active).then_some(());
     }
+    Some(())
 }
 
-fn advance(window: HWND, mut paste: Paste) -> Option<Paste> {
+fn advance(window: HWND, paste: &mut Paste) -> bool {
     let expired = Instant::now() >= paste.deadline;
     if !paste.read && !expired {
-        return Some(paste);
+        return true;
     }
     // Opening successfully here establishes that the renderer's client released the clipboard.
     let Some(lock) = Clipboard::open(window) else {
-        return Some(paste);
+        return true;
     };
     if !owned(window, paste.sequence) {
-        return None; // Never empty a newer user copy.
+        return false; // Never empty a newer user copy.
     }
     if paste.read
         && active(paste.target, paste.revision)
@@ -411,10 +452,10 @@ fn advance(window: HWND, mut paste: Paste) -> Option<Paste> {
         paste.sequence = unsafe { GetClipboardSequenceNumber() };
         paste.read = false;
         paste.deadline = Instant::now() + LIMIT;
-        return Some(paste);
+        return true;
     }
     lock.restore(&mut paste.saved);
-    None
+    false
 }
 
 // A reader may still have the clipboard open when stop is requested. Keep the
@@ -429,7 +470,7 @@ pub(super) fn can_quit() -> bool {
             paste.deadline = Instant::now();
             false
         } else {
-            true
+            state.retained_archives.is_empty()
         }
     })
 }
@@ -439,7 +480,11 @@ pub(super) fn message(window: HWND, message: u32, w: WPARAM) -> bool {
         WM_DESTROYCLIPBOARD => {
             // A new owner emptied the clipboard. Drop our obsolete transaction
             // immediately, so another Tab need not wait for its deadline.
-            STATE.with_borrow_mut(|state| state.paste = None);
+            STATE.with_borrow_mut(|state| {
+                if let Some(paste) = state.paste.take() {
+                    state.retire(paste);
+                }
+            });
         }
         READY => {
             prepare();
@@ -448,8 +493,16 @@ pub(super) fn message(window: HWND, message: u32, w: WPARAM) -> bool {
         WM_TIMER if w.0 == TIMER => {
             if let Some(lookup) = STATE.with_borrow_mut(|state| state.lookup.take()) {
                 match lookup.result.try_recv() {
-                    Ok(Some(inline)) => begin(window, lookup, inline),
-                    Ok(None) | Err(TryRecvError::Disconnected)
+                    Ok(Ok(Some(delivery))) => {
+                        let zip = matches!(delivery, Delivery::Zip(_));
+                        if begin(window, lookup, delivery).is_none() && zip {
+                            report(Failure::ZipDispatch);
+                        }
+                    }
+                    Ok(Err(error)) if active(lookup.target, lookup.revision) => {
+                        report(Failure::Preparation(error));
+                    }
+                    Ok(Ok(None)) | Err(TryRecvError::Disconnected)
                         if active(lookup.target, lookup.revision) =>
                     {
                         send(&pair(VK_TAB));
@@ -460,9 +513,14 @@ pub(super) fn message(window: HWND, message: u32, w: WPARAM) -> bool {
                     _ => {}
                 }
             }
-            if let Some(paste) = STATE.with_borrow_mut(|state| state.paste.take()) {
+            if let Some(mut paste) = STATE.with_borrow_mut(|state| state.paste.take()) {
                 let was_file_pending = paste.next.is_some();
-                let paste = advance(window, paste);
+                let paste = if advance(window, &mut paste) {
+                    Some(paste)
+                } else {
+                    STATE.with_borrow_mut(|state| state.retire(paste));
+                    None
+                };
                 let send_file = paste
                     .as_ref()
                     .is_some_and(|paste| was_file_pending && paste.next.is_none());
@@ -481,7 +539,15 @@ pub(super) fn message(window: HWND, message: u32, w: WPARAM) -> bool {
                     });
                 }
             }
-            if STATE.with_borrow(|state| state.lookup.is_none() && state.paste.is_none()) {
+            if STATE.with_borrow_mut(|state| {
+                let now = Instant::now();
+                state
+                    .retained_archives
+                    .retain(|(deadline, _)| *deadline > now);
+                state.lookup.is_none()
+                    && state.paste.is_none()
+                    && state.retained_archives.is_empty()
+            }) {
                 let _ = unsafe { KillTimer(window, TIMER) };
                 if STATE.with_borrow(|state| state.closing) {
                     unsafe { PostQuitMessage(0) };
@@ -494,10 +560,14 @@ pub(super) fn message(window: HWND, message: u32, w: WPARAM) -> bool {
             STATE.with_borrow_mut(|state| {
                 if let Some(paste) = &mut state.paste
                     && paste.current.format as usize == w.0
-                    && paste.current.render()
                 {
-                    paste.sequence = unsafe { GetClipboardSequenceNumber() };
-                    paste.read = reader == paste.target.1 || reader_root == paste.target.0;
+                    if paste.current.render() {
+                        paste.sequence = unsafe { GetClipboardSequenceNumber() };
+                        paste.read = reader == paste.target.1 || reader_root == paste.target.0;
+                        paste.archive_exposed = paste.archive.is_some();
+                    } else if paste.archive.is_some() && !paste.archive_exposed {
+                        report(Failure::ZipDispatch);
+                    }
                 }
             });
         }

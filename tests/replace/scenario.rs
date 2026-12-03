@@ -220,7 +220,71 @@ fn exact_name_delivers_inline_and_restores_clipboard() {
             pastes => panic!("unexpected delivery: {pastes:?}"),
         }
     });
+    configured_delivery(&fixture, &receiver);
     assert_eq!(receiver.submissions(), 0);
+}
+
+fn configured_delivery(fixture: &Fixture, receiver: &Receiver) {
+    super::discover::archive_fixture(&fixture.home.join(".agents/skills/review"));
+    let config = fixture.home.join(".cliparcel/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let replace_review = || {
+        receiver.reset();
+        receiver.type_text(":review");
+        receiver.wait(|| receiver.text() == "left:reviewRIGHT");
+        receiver.tab();
+    };
+
+    std::fs::write(&config, "[skills.review]\nmode = 'zip'\n").unwrap();
+    replace_review();
+    receiver.wait(|| !receiver.pastes().is_empty());
+    let pastes = receiver.pastes();
+    let [Paste::Files(files)] = pastes.as_slice() else {
+        panic!("expected one file paste, got {:?}", receiver.pastes());
+    };
+    let [(path, bytes)] = files.as_slice() else {
+        panic!("expected one archive attachment");
+    };
+    assert_eq!(path.file_name().unwrap(), "review.zip");
+    super::discover::check_archive(bytes);
+    assert_eq!(receiver.text(), "leftRIGHT");
+    assert_eq!(receiver.selection(), (4, 4));
+    receiver.wait(|| receiver.clipboard_text().as_deref() == Some("prior"));
+    assert_eq!(std::fs::read(path).unwrap(), *bytes);
+    receiver.paste();
+    receiver.wait(|| receiver.pastes().len() == 2);
+    assert_eq!(
+        receiver.pastes().pop(),
+        Some(Paste::Text("prior".into(), Some(0x1020_3040)))
+    );
+    receiver.wait(|| !path.exists());
+
+    std::fs::write(
+        &config,
+        "default_mode = 'zip'\n[skills.review]\nmode = 'inline'\n",
+    )
+    .unwrap();
+    replace_review();
+    receiver.wait(|| receiver.pastes().len() == 2);
+    assert!(
+        matches!(receiver.pastes().as_slice(), [Paste::Text(_, None), Paste::Files(files)] if files.len() == 2)
+    );
+    receiver.wait(|| receiver.clipboard_text().as_deref() == Some("prior"));
+
+    std::fs::write(&config, "default_mode = 'typo'\n").unwrap();
+    let tabs = receiver.tabs();
+    replace_review();
+    receiver.wait(|| receiver.configuration_failed());
+    assert_eq!(receiver.text(), "left:reviewRIGHT");
+    assert_eq!(receiver.selection(), (11, 11));
+    assert_eq!(receiver.tabs(), tabs);
+    assert!(receiver.pastes().is_empty());
+    receiver.paste();
+    receiver.wait(|| !receiver.pastes().is_empty());
+    assert_eq!(
+        receiver.pastes(),
+        [Paste::Text("prior".into(), Some(0x1020_3040))]
+    );
 }
 
 struct DesktopLock(HANDLE);

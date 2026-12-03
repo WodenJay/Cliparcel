@@ -33,19 +33,108 @@ fn write(home: &Path, path: &str, bytes: &[u8]) -> PathBuf {
 
 pub(super) fn portable() {
     let home = Home::new();
+    archive_modes(&home.0);
+    let home = Home::new();
     exercise(&home.0, |name| {
-        super::replace::prepare(&home.0, name).map(|inline| {
-            let files = inline
-                .files
-                .into_iter()
-                .map(|path| {
-                    let bytes = std::fs::read(&path).unwrap();
-                    (path, bytes)
-                })
-                .collect();
-            (inline.manifest, files)
-        })
+        super::replace::prepare(&home.0, name)
+            .unwrap()
+            .map(|delivery| {
+                let super::replace::Delivery::Inline(inline) = delivery else {
+                    panic!("expected inline delivery");
+                };
+                let files = inline
+                    .files
+                    .into_iter()
+                    .map(|path| {
+                        let bytes = std::fs::read(&path).unwrap();
+                        (path, bytes)
+                    })
+                    .collect();
+                (inline.manifest, files)
+            })
     });
+}
+
+fn archive_modes(home: &Path) {
+    use super::replace::{Delivery, PrepareError, prepare};
+
+    let root = home.join(".agents/skills/review");
+    archive_fixture(&root);
+    assert!(matches!(
+        prepare(home, "review"),
+        Ok(Some(Delivery::Inline(_)))
+    ));
+    let config = write(home, ".cliparcel/config.toml", b"default_mode = 'zip'\n");
+    let Delivery::Zip(archive) = prepare(home, "review").unwrap().unwrap() else {
+        panic!("expected ZIP delivery");
+    };
+    let path = archive.path();
+    assert_eq!(path.file_name().unwrap(), "review.zip");
+    check_archive(&std::fs::read(&path).unwrap());
+    drop(archive);
+    assert!(!path.exists());
+
+    std::fs::write(
+        &config,
+        "default_mode = 'zip'\n[skills.review]\nmode = 'inline'\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        prepare(home, "review"),
+        Ok(Some(Delivery::Inline(_)))
+    ));
+    std::fs::write(&config, "[skills.review]\nmode = 'zip'\n").unwrap();
+    assert!(matches!(
+        prepare(home, "review"),
+        Ok(Some(Delivery::Zip(_)))
+    ));
+    for invalid in [
+        "[",
+        "default_mode = 'unknown'",
+        "[skills.other]\nmode = true",
+        "defaut_mode = 'zip'",
+    ] {
+        std::fs::write(&config, invalid).unwrap();
+        assert!(matches!(
+            prepare(home, "review"),
+            Err(PrepareError::Configuration(_))
+        ));
+    }
+    std::fs::remove_file(&config).unwrap();
+    std::fs::create_dir(&config).unwrap();
+    assert!(matches!(
+        prepare(home, "review"),
+        Err(PrepareError::Configuration(_))
+    ));
+    assert!(matches!(prepare(home, "unknown"), Ok(None)));
+}
+
+pub(super) fn archive_fixture(root: &Path) {
+    write(root, "SKILL.md", b"# Review\r\n");
+    write(root, "assets/nested/raw.bin", &[0, 255, 128, 13, 10]);
+    std::fs::create_dir_all(root.join("assets/empty")).unwrap();
+}
+
+pub(super) fn check_archive(bytes: &[u8]) {
+    let target = Home::new();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    assert_eq!(archive.len(), 6);
+    archive.extract(&target.0).unwrap();
+    let review = target.0.join("review");
+    assert_eq!(
+        std::fs::read(review.join("SKILL.md")).unwrap(),
+        b"# Review\r\n"
+    );
+    assert_eq!(
+        std::fs::read(review.join("assets/nested/raw.bin")).unwrap(),
+        [0, 255, 128, 13, 10]
+    );
+    assert_eq!(
+        std::fs::read_dir(review.join("assets/empty"))
+            .unwrap()
+            .count(),
+        0
+    );
 }
 
 type Delivery = (String, Vec<(PathBuf, Vec<u8>)>);

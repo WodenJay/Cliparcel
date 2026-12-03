@@ -1,29 +1,138 @@
+mod config;
+
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
+
+use tempfile::TempDir;
+use zip::{ZipWriter, write::SimpleFileOptions};
+
+use super::skills::{Entry, Skill};
+
+pub(crate) enum Delivery {
+    Inline(Inline),
+    Zip(Archive),
+}
+
+pub(crate) struct Archive {
+    directory: TempDir,
+    filename: String,
+}
+
+impl Archive {
+    pub(crate) fn path(&self) -> PathBuf {
+        self.directory.path().join(&self.filename)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum PrepareError {
+    Configuration(String),
+    Inline(io::Error),
+    Zip(io::Error),
+}
+
+impl std::fmt::Display for PrepareError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Configuration(error) => write!(f, "Invalid Cliparcel configuration: {error}"),
+            Self::Inline(error) => write!(f, "Can't prepare Skill: {error}"),
+            Self::Zip(error) => write!(f, "Can't prepare .zip: {error}"),
+        }
+    }
+}
 
 pub(crate) struct Inline {
     pub(crate) manifest: String,
     pub(crate) files: Vec<PathBuf>,
 }
 
-pub(crate) fn prepare(home: &Path, name: &str) -> Option<Inline> {
-    let skill = super::skills::snapshot(home)
+pub(crate) fn prepare(home: &Path, name: &str) -> Result<Option<Delivery>, PrepareError> {
+    let Some(skill) = super::skills::snapshot(home)
         .into_iter()
-        .find(|skill| skill.name == name)?;
+        .find(|skill| skill.name == name)
+    else {
+        return Ok(None);
+    };
+    prepare_skill(home, &skill).map(Some)
+}
+
+fn prepare_skill(home: &Path, skill: &Skill) -> Result<Delivery, PrepareError> {
+    let mode = config::mode(home, &skill.name).map_err(PrepareError::Configuration)?;
+    let prepare = || {
+        let entries = skill.entries()?;
+        if !entries
+            .iter()
+            .any(|entry| !entry.is_dir && entry.relative == Path::new("SKILL.md"))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "SKILL.md is missing",
+            ));
+        }
+        match mode {
+            config::Mode::Inline => inline(skill, entries).map(Delivery::Inline).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Skill path is not valid XML text",
+                )
+            }),
+            config::Mode::Zip => archive(skill, entries).map(Delivery::Zip),
+        }
+    };
+    prepare().map_err(match mode {
+        config::Mode::Inline => PrepareError::Inline,
+        config::Mode::Zip => PrepareError::Zip,
+    })
+}
+
+fn archive(skill: &Skill, entries: Vec<Entry>) -> io::Result<Archive> {
+    let archive = Archive {
+        directory: tempfile::Builder::new().prefix("cliparcel-").tempdir()?,
+        filename: format!("{}.zip", skill.name),
+    };
+    let mut zip = ZipWriter::new(File::create_new(archive.path())?);
+    let options = SimpleFileOptions::default();
+    zip.add_directory(format!("{}/", skill.name), options)?;
+    for entry in entries {
+        let path = relative_name(&entry.relative)
+            .filter(|path| !path.contains('\\'))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid ZIP entry path"))?;
+        let name = format!("{}/{path}", skill.name);
+        if entry.is_dir {
+            zip.add_directory(name, options)?;
+        } else {
+            let mut file = fs::File::open(skill.path.join(entry.relative))?;
+            zip.start_file(
+                name,
+                options.large_file(file.metadata()?.len() >= u32::MAX.into()),
+            )?;
+            io::copy(&mut file, &mut zip)?;
+        }
+    }
+    zip.finish()?;
+    Ok(archive)
+}
+
+fn relative_name(path: &Path) -> Option<String> {
+    let parts = path
+        .iter()
+        .map(|part| part.to_str())
+        .collect::<Option<Vec<_>>>()?;
+    Some(parts.join("/"))
+}
+
+fn inline(skill: &Skill, entries: Vec<Entry>) -> Option<Inline> {
     let mut files = Vec::new();
-    for entry in skill.entries().ok()? {
+    for entry in entries {
         if !entry.is_dir {
-            let parts = entry
-                .relative
-                .iter()
-                .map(|part| part.to_str())
-                .collect::<Option<Vec<_>>>()?;
-            files.push((parts.join("/"), skill.path.join(entry.relative)));
+            files.push((
+                relative_name(&entry.relative)?,
+                skill.path.join(entry.relative),
+            ));
         }
     }
     files.sort_by(|a, b| (a.0 != "SKILL.md", &a.0).cmp(&(b.0 != "SKILL.md", &b.0)));
-    if files.first()?.0 != "SKILL.md" {
-        return None;
-    }
     let mut manifest = String::from("<skill name=\"");
     attribute(&mut manifest, &skill.name)?;
     manifest.push_str("\">");
