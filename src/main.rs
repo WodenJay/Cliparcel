@@ -2,6 +2,9 @@
 #[path = "platform/windows/mod.rs"]
 pub(crate) mod windows;
 
+#[cfg(windows)]
+mod ui;
+
 #[cfg(any(windows, test))]
 pub(crate) mod replace;
 #[cfg(any(windows, test))]

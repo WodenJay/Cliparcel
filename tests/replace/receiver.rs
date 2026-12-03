@@ -23,6 +23,8 @@ struct Observations {
     submissions: usize,
     copy_during_paste: bool,
     snapshot_attempted: bool,
+    ignore_next_paste: bool,
+    ignored_paste: bool,
 }
 thread_local! { static OBSERVED: RefCell<Observations> = RefCell::default(); }
 
@@ -135,11 +137,8 @@ impl Receiver {
             }
             assert!(
                 Instant::now() < deadline,
-                "receiver timed out (stage {:?}, tabs {}): {:?} {:?}",
-                unsafe {
-                    FindWindowW(w!("Cliparcel.Tray.Window"), w!("Cliparcel"))
-                        .map(|hwnd| GetPropW(hwnd, w!("Cliparcel.Acceptance.Stage")))
-                },
+                "receiver timed out (capsule {:?}, tabs {}): {:?} {:?}",
+                self.capsule(),
                 self.tabs(),
                 self.text(),
                 self.pastes()
@@ -237,10 +236,31 @@ impl Receiver {
         }
     }
 
-    pub(super) fn configuration_failed(&self) -> bool {
-        unsafe { FindWindowW(w!("Cliparcel.Tray.Window"), w!("Cliparcel")) }.is_ok_and(
-            |hwnd| unsafe { GetPropW(hwnd, w!("Cliparcel.Acceptance.Stage")) }.0 as usize == 8,
-        )
+    pub(super) fn capsule(&self) -> Option<String> {
+        let mut previous = HWND::default();
+        unsafe {
+            // GPUI's native top-level window class, observed from the receiver process.
+            while let Ok(hwnd) = FindWindowExW(None, previous, w!("Zed::Window"), None) {
+                if IsWindowVisible(hwnd).as_bool() {
+                    let mut title = [0; 128];
+                    let len = GetWindowTextW(hwnd, &mut title);
+                    return Some(String::from_utf16(&title[..len as usize]).unwrap());
+                }
+                previous = hwnd;
+            }
+        }
+        None
+    }
+
+    pub(super) fn ignore_next_paste(&self) {
+        OBSERVED.with_borrow_mut(|state| {
+            state.ignore_next_paste = true;
+            state.ignored_paste = false;
+        });
+    }
+
+    pub(super) fn ignored_paste(&self) -> bool {
+        OBSERVED.with_borrow(|state| state.ignored_paste)
     }
 
     pub(super) fn snapshot_attempted(&self) -> bool {
@@ -295,6 +315,16 @@ unsafe extern "system" fn edit_proc(
             return LRESULT(0);
         }
         if message == WM_KEYDOWN && w.0 == VK_V.0 as usize && GetKeyState(VK_CONTROL.0.into()) < 0 {
+            if OBSERVED.with_borrow_mut(|state| {
+                if std::mem::take(&mut state.ignore_next_paste) {
+                    state.ignored_paste = true;
+                    true
+                } else {
+                    false
+                }
+            }) {
+                return LRESULT(0);
+            }
             let observed = receive(edit);
             if let Paste::Text(text, _) = &observed {
                 let wide: Vec<_> = text.encode_utf16().chain([0]).collect();

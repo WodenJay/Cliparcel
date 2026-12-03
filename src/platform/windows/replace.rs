@@ -10,6 +10,7 @@ use windows::Win32::UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAn
 use super::super::{
     replace::{Archive, Delivery, PrepareError},
     trigger::{self, Candidate, Decision},
+    ui::Capsules,
 };
 
 use super::clipboard::{Clipboard, Data};
@@ -33,6 +34,7 @@ struct State {
     paste: Option<Paste>,
     retained_archives: Vec<(Instant, Archive)>,
     closing: bool,
+    capsules: Option<Capsules>,
 }
 
 impl State {
@@ -132,12 +134,16 @@ impl Drop for Listener {
             let _ = UnhookWinEvent(self.2);
             let _ = UnhookWinEvent(self.3);
         }
-        let (window, paste) = STATE.with_borrow_mut(|state| (state.window, state.paste.take()));
+        let (window, paste, capsules) = STATE
+            .with_borrow_mut(|state| (state.window, state.paste.take(), state.capsules.take()));
         if let Some(mut paste) = paste
             && let Some(lock) = Clipboard::open(window)
             && owned(window, paste.sequence)
         {
             lock.restore(&mut paste.saved);
+        }
+        if let Some(capsules) = capsules {
+            capsules.stop();
         }
     }
 }
@@ -338,40 +344,37 @@ fn owned(window: HWND, sequence: u32) -> bool {
     unsafe { GetClipboardOwner() == Ok(window) && GetClipboardSequenceNumber() == sequence }
 }
 
-fn stage(n: usize) {
-    #[cfg(test)]
-    if let Ok(window) = unsafe { FindWindowW(super::CLASS, super::TITLE) } {
-        let _ = unsafe {
-            SetPropW(
-                window,
-                windows::core::w!("Cliparcel.Acceptance.Stage"),
-                HANDLE(n as _),
-            )
-        };
-    }
-    let _ = n;
-}
-
 enum Failure {
     Preparation(PrepareError),
     ZipDispatch,
 }
 
 // Presentation seam: report only confirmed local errors, never a read timeout.
-fn report(failure: Failure) {
-    match failure {
-        Failure::Preparation(error) => {
-            if matches!(error, PrepareError::Configuration(_)) {
-                stage(8);
-            }
-            eprintln!("cliparcel: {error}");
+fn report(target: Target, failure: Failure) {
+    let text = match &failure {
+        Failure::Preparation(PrepareError::Configuration(_)) => {
+            "Invalid Cliparcel configuration. Check config.toml."
         }
-        Failure::ZipDispatch => eprintln!("cliparcel: Can't past .zip"),
+        Failure::Preparation(PrepareError::Zip(_)) | Failure::ZipDispatch => "Can't past .zip",
+        Failure::Preparation(PrepareError::Inline(_)) => "Can't prepare Skill",
+    };
+    match failure {
+        Failure::Preparation(error) => eprintln!("cliparcel: {error}"),
+        Failure::ZipDispatch => eprintln!("cliparcel: {text}"),
     }
+    STATE.with_borrow_mut(|state| {
+        if !state.closing {
+            if state.capsules.is_none() {
+                state.capsules = Capsules::start().ok();
+            }
+            if let Some(capsules) = &state.capsules {
+                capsules.show(target.0, text);
+            }
+        }
+    });
 }
 
 fn prepare() {
-    stage(1);
     let Some((name, target, revision)) = STATE.with_borrow_mut(|state| state.tab.take()) else {
         return;
     };
@@ -435,7 +438,6 @@ fn begin(window: HWND, lookup: Lookup, delivery: Delivery) -> Option<()> {
     if !active(lookup.target, lookup.revision) {
         return Some(());
     }
-    stage(2);
     let (current, next, archive) = match delivery {
         Delivery::Inline(inline) => (
             Data::text(&inline.manifest)?,
@@ -445,12 +447,10 @@ fn begin(window: HWND, lookup: Lookup, delivery: Delivery) -> Option<()> {
         Delivery::Zip(archive) => (Data::files(&[archive.path()])?, None, Some(archive)),
     };
     let lock = Clipboard::open(window)?;
-    stage(3);
     let mut saved = lock.snapshot()?;
     if !active(lookup.target, lookup.revision) {
         return Some(());
     }
-    stage(4);
     if !lock.publish_delayed(current.format) {
         if unsafe { GetClipboardOwner() } == Ok(window) {
             lock.restore(&mut saved);
@@ -476,10 +476,8 @@ fn begin(window: HWND, lookup: Lookup, delivery: Delivery) -> Option<()> {
         .flat_map(|_| pair(VK_BACK))
         .chain(paste_keys())
         .collect();
-    stage(5);
     let is_active = active(lookup.target, lookup.revision);
     if !is_active || !owned(window, sequence) || !send(&inputs) {
-        stage(if is_active { 7 } else { 6 });
         STATE.with_borrow_mut(|state| state.paste.as_mut().unwrap().deadline = Instant::now());
         return (!is_active).then_some(());
     }
@@ -548,12 +546,13 @@ pub(super) fn message(window: HWND, message: u32, w: WPARAM) -> bool {
                 match lookup.result.try_recv() {
                     Ok(Action::Replace(Ok(delivery))) => {
                         let zip = matches!(delivery, Delivery::Zip(_));
+                        let target = lookup.target;
                         if begin(window, lookup, delivery).is_none() && zip {
-                            report(Failure::ZipDispatch);
+                            report(target, Failure::ZipDispatch);
                         }
                     }
                     Ok(Action::Replace(Err(error))) if active(lookup.target, lookup.revision) => {
-                        report(Failure::Preparation(error));
+                        report(lookup.target, Failure::Preparation(error));
                     }
                     Ok(Action::Complete(suffix)) => complete(lookup, &suffix),
                     Ok(Action::Pass) | Err(TryRecvError::Disconnected)
@@ -611,7 +610,7 @@ pub(super) fn message(window: HWND, message: u32, w: WPARAM) -> bool {
         WM_RENDERFORMAT => {
             let reader = unsafe { GetOpenClipboardWindow() }.unwrap_or_default();
             let reader_root = unsafe { GetAncestor(reader, GA_ROOT) };
-            STATE.with_borrow_mut(|state| {
+            let failed = STATE.with_borrow_mut(|state| {
                 if let Some(paste) = &mut state.paste
                     && paste.current.format as usize == w.0
                 {
@@ -620,10 +619,15 @@ pub(super) fn message(window: HWND, message: u32, w: WPARAM) -> bool {
                         paste.read = reader == paste.target.1 || reader_root == paste.target.0;
                         paste.archive_exposed = paste.archive.is_some();
                     } else if paste.archive.is_some() && !paste.archive_exposed {
-                        report(Failure::ZipDispatch);
+                        paste.deadline = Instant::now();
+                        return Some(paste.target);
                     }
                 }
+                None
             });
+            if let Some(target) = failed {
+                report(target, Failure::ZipDispatch);
+            }
         }
         _ => return false,
     }

@@ -1,6 +1,7 @@
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::*;
 use windows::Win32::System::{DataExchange::CountClipboardFormats, Registry::*, Threading::*};
@@ -279,17 +280,74 @@ fn configured_delivery(fixture: &Fixture, receiver: &Receiver) {
     std::fs::write(&config, "default_mode = 'typo'\n").unwrap();
     let tabs = receiver.tabs();
     replace_review();
-    receiver.wait(|| receiver.configuration_failed());
+    receiver.wait(|| receiver.capsule().is_some());
+    assert_eq!(
+        receiver.capsule().as_deref(),
+        Some("Invalid Cliparcel configuration. Check config.toml.")
+    );
     assert_eq!(receiver.text(), "left:reviewRIGHT");
     assert_eq!(receiver.selection(), (11, 11));
     assert_eq!(receiver.tabs(), tabs);
     assert!(receiver.pastes().is_empty());
+    receiver.type_text("x");
+    receiver.wait(|| receiver.text() == "left:reviewxRIGHT");
+    assert!(receiver.capsule().is_some());
+    receiver.wait(|| receiver.capsule().is_none());
     receiver.paste();
     receiver.wait(|| !receiver.pastes().is_empty());
     assert_eq!(
         receiver.pastes(),
         [Paste::Text("prior".into(), Some(0x1020_3040))]
     );
+
+    std::fs::write(&config, "default_mode = 'zip'\n").unwrap();
+    // A real sharing violation prevents reading SKILL.md during ZIP preparation.
+    let locked = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(fixture.home.join(".agents/skills/review/SKILL.md"))
+        .unwrap();
+    replace_review();
+    verify_zip_failure(receiver);
+    assert_eq!(receiver.clipboard_text().as_deref(), Some("prior"));
+    drop(locked);
+
+    // The archive can be prepared, but the local paste cannot start safely.
+    receiver.seed_unrenderable_format();
+    replace_review();
+    verify_zip_failure(receiver);
+    assert_eq!(receiver.clipboard_text().as_deref(), Some("untouched"));
+
+    receiver.seed("prior", 0x1020_3040);
+    receiver.ignore_next_paste();
+    replace_review();
+    receiver.wait(|| receiver.ignored_paste());
+    assert_eq!(receiver.text(), "leftRIGHT");
+    receiver.type_text("x");
+    let check = || {
+        assert_eq!(receiver.capsule(), None);
+        assert!(receiver.pastes().is_empty());
+    };
+    receiver.wait(|| {
+        check();
+        receiver.text() == "leftxRIGHT" && receiver.clipboard_text().as_deref() == Some("prior")
+    });
+    let until = Instant::now() + Duration::from_millis(300);
+    receiver.wait(|| {
+        check();
+        Instant::now() >= until
+    });
+}
+
+fn verify_zip_failure(receiver: &Receiver) {
+    receiver.wait(|| receiver.capsule().is_some());
+    assert_eq!(receiver.capsule().as_deref(), Some("Can't past .zip"));
+    assert_eq!(receiver.text(), "left:reviewRIGHT");
+    assert!(receiver.pastes().is_empty());
+    receiver.type_text("x");
+    receiver.wait(|| receiver.text() == "left:reviewxRIGHT");
+    assert!(receiver.capsule().is_some());
+    receiver.wait(|| receiver.capsule().is_none());
 }
 
 struct DesktopLock(HANDLE);
