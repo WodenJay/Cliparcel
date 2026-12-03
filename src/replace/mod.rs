@@ -14,15 +14,13 @@ pub(crate) fn prepare(home: &Path, name: &str) -> Option<Inline> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn single_entry_is_manifest_plus_original_file() {
         let home = std::env::temp_dir().join(format!("cliparcel-entry-{}", std::process::id()));
         let entry = home.join(".agents/skills/review/SKILL.md");
         std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
         std::fs::write(&entry, b"original Markdown").unwrap();
-        let delivery = prepare(&home, "review");
+        let delivery = super::prepare(&home, "review");
         std::fs::remove_dir_all(home).unwrap();
         let delivery = delivery.expect("exact installed name");
         assert_eq!(

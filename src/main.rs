@@ -1,6 +1,6 @@
 #[cfg(windows)]
 #[path = "platform/windows/mod.rs"]
-mod windows;
+pub(crate) mod windows;
 
 #[cfg(any(windows, test))]
 mod replace;
@@ -16,8 +16,9 @@ const HELP: &str = "Control Cliparcel on the Windows desktop.
 Usage: cliparcel <command>
 
 Commands:
-  start  Start one background instance with a tray icon
-  stop   Stop the background instance and remove its tray icon
+  start      Start one background instance with a tray icon
+  stop       Stop the background instance and remove its tray icon
+  autostart  Control whether Cliparcel starts at Windows login
 
 Options:
   -h, --help  Show help
@@ -33,6 +34,8 @@ Options:
 
 Run on an interactive Windows desktop. The instance stays running when you
 close the terminal. Running start again leaves the existing instance running.
+The first start enables login startup unless you have already disabled it.
+Run cliparcel autostart --help to change this preference.
 To stop it, run cliparcel stop or right-click Cliparcel in the Windows notification
 area and choose Quit. Look in the overflow area if the icon is hidden.
 
@@ -51,17 +54,43 @@ Options:
   -h, --help  Show help
 
 If no instance is running, stop succeeds without doing anything.
+Stopping does not change the login startup preference.
 
 Examples:
   cliparcel stop";
 
-fn main() -> ExitCode {
+const AUTOSTART_HELP: &str = "Control whether Cliparcel starts at Windows login.
+
+Usage: cliparcel autostart <enable|disable>
+
+Arguments:
+  enable   Start Cliparcel automatically at login
+  disable  Do not start Cliparcel automatically at login
+
+Options:
+  -h, --help  Show help
+
+Applies only to the current Windows user. The tray's Start at login toggle
+controls the same setting. Neither action starts or stops the current session.
+
+Examples:
+  cliparcel autostart disable
+  cliparcel autostart enable";
+
+pub(crate) fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let args: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap_or("")).collect();
     let result = match args.as_slice() {
         [] | ["-h" | "--help"] => Ok(HELP),
         ["start", "-h" | "--help"] => Ok(START_HELP),
         ["stop", "-h" | "--help"] => Ok(STOP_HELP),
+        ["autostart", "-h" | "--help"] => Ok(AUTOSTART_HELP),
+        #[cfg(windows)]
+        ["autostart", action @ ("enable" | "disable")] => {
+            windows::set_autostart(*action == "enable")
+        }
+        #[cfg(not(windows))]
+        ["autostart", "enable" | "disable"] => Err("Cliparcel requires Windows.".into()),
         #[cfg(windows)]
         ["start"] => windows::start(),
         #[cfg(windows)]
