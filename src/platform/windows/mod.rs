@@ -1,3 +1,5 @@
+mod autostart;
+
 use std::os::windows::ffi::OsStrExt;
 use std::time::{Duration, Instant};
 
@@ -10,6 +12,7 @@ const CLASS: windows::core::PCWSTR = w!("Cliparcel.Tray.Window");
 const TITLE: windows::core::PCWSTR = w!("Cliparcel");
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const QUIT: usize = 1;
+const AUTOSTART: usize = 2;
 const TIMEOUT_MS: u32 = 5000;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -69,6 +72,15 @@ pub(crate) fn start() -> Result<&'static str> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+pub(crate) fn set_autostart(enabled: bool) -> Result<&'static str> {
+    autostart::set(enabled)?;
+    Ok(if enabled {
+        "Enabled Cliparcel login startup."
+    } else {
+        "Disabled Cliparcel login startup."
+    })
 }
 
 pub(crate) fn stop() -> Result<&'static str> {
@@ -141,8 +153,8 @@ pub(crate) fn run() -> Result<()> {
         }
         icon.Anonymous.uVersion = NOTIFYICON_VERSION_4;
         let result = if Shell_NotifyIconW(NIM_SETVERSION, &icon).as_bool() {
-            SetWindowTextW(window, TITLE)
-                .map_err(Into::into)
+            autostart::initialize()
+                .and_then(|()| SetWindowTextW(window, TITLE).map_err(Into::into))
                 .and_then(|()| message_loop())
         } else {
             Err("Windows did not configure the tray icon.".into())
@@ -177,6 +189,18 @@ fn icon_data(window: HWND) -> NOTIFYICONDATAW {
     }
 }
 
+pub(crate) fn build_tray_menu(menu: HMENU) -> windows::core::Result<()> {
+    let flags = match autostart::enabled() {
+        Ok(true) => MF_CHECKED,
+        Ok(false) => MF_UNCHECKED,
+        Err(_) => MF_GRAYED,
+    };
+    unsafe {
+        AppendMenuW(menu, MF_STRING | flags, AUTOSTART, w!("Start at login"))?;
+        AppendMenuW(menu, MF_STRING, QUIT, w!("Quit"))
+    }
+}
+
 unsafe extern "system" fn window_proc(
     window: HWND,
     message: u32,
@@ -190,11 +214,14 @@ unsafe extern "system" fn window_proc(
                 PostQuitMessage(0);
             }
             WM_COMMAND if wparam.0 == QUIT && lparam.0 == 0 => PostQuitMessage(0),
+            WM_COMMAND if wparam.0 == AUTOSTART && lparam.0 == 0 => {
+                let _ = autostart::toggle();
+            }
             TRAY_MESSAGE if lparam.0 as u16 == WM_CONTEXTMENU as u16 => {
                 if let Ok(menu) = CreatePopupMenu() {
                     let x = wparam.0 as i16 as i32;
                     let y = (wparam.0 >> 16) as i16 as i32;
-                    if AppendMenuW(menu, MF_STRING, QUIT, w!("Quit")).is_ok() {
+                    if build_tray_menu(menu).is_ok() {
                         let _ = SetForegroundWindow(window);
                         let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON, x, y, 0, window, None);
                         let _ = PostMessageW(window, WM_NULL, WPARAM(0), LPARAM(0));
