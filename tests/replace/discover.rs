@@ -251,11 +251,11 @@ pub(super) fn exercise(home: &Path, mut deliver: impl FnMut(&str) -> Option<Deli
     assert!(deliver("ignored").is_none());
     write(
         home,
-        "unrelated/hidden-from-collection/SKILL.md",
+        "collection-probe/hidden-from-collection/SKILL.md",
         b"not searched",
     );
     std::fs::create_dir_all(home.join(".claude")).unwrap();
-    link_dir(&home.join(".claude/skills"), home);
+    link_dir(&home.join(".claude/skill"), &home.join("collection-probe"));
     assert!(deliver("hidden-from-collection").is_none());
 }
 

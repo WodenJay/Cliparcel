@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::*;
@@ -15,9 +15,10 @@ use super::super::{
 
 use super::clipboard::{Clipboard, Data};
 
-const READY: u32 = WM_APP + 2;
 const TIMER: usize = 1;
 const OUR_INPUT: usize = 0x4350_4152;
+const REPLAY_MASK: usize = !0xffff;
+const REPLAY_TAG: usize = 0x4351_0000;
 const LIMIT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -34,8 +35,9 @@ struct State {
     target: Target,
     revision: u64,
     candidate: Candidate,
-    tab: Option<Lookup>,
     tab_held: bool,
+    replay: usize,
+    replay_serial: usize,
     lookup: Option<Lookup>,
     paste: Option<Paste>,
     retained_files: Vec<tempfile::TempDir>,
@@ -67,6 +69,7 @@ enum Action {
 }
 
 struct Lookup {
+    probe: Probe,
     result: Receiver<Action>,
     name: String,
     target: Target,
@@ -77,6 +80,42 @@ struct Lookup {
 impl Lookup {
     fn active(&self) -> bool {
         active(self.target, self.revision) && caret(self.target) == self.caret
+    }
+
+    fn replayable(&self, state: &State) -> bool {
+        state.is_current(self.target, self.revision)
+            && target() == self.target
+            && !modifiers()
+            && !down(VK_SHIFT)
+    }
+}
+
+// An unresolved worker can scan, but may not create temporary files until its
+// match is accepted. Dropping the probe is therefore safe during shutdown.
+type Match = Option<Sender<()>>;
+enum Probe {
+    Pending(Receiver<Match>),
+    Approved,
+    Abandoned,
+}
+
+impl Probe {
+    fn poll(&mut self) -> Option<bool> {
+        let Self::Pending(decision) = self else {
+            return Some(true);
+        };
+        match decision.try_recv() {
+            Ok(Some(approve)) => {
+                if approve.send(()).is_ok() {
+                    *self = Self::Approved;
+                    Some(true)
+                } else {
+                    Some(false)
+                }
+            }
+            Ok(None) | Err(TryRecvError::Disconnected) => Some(false),
+            Err(TryRecvError::Empty) => None,
+        }
     }
 }
 
@@ -249,31 +288,95 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let event = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
-        if event.dwExtraInfo != OUR_INPUT && key(event, w.0 as u32) {
+        if event.dwExtraInfo & REPLAY_MASK == REPLAY_TAG && event.flags.contains(LLKHF_INJECTED) {
+            STATE.with_borrow_mut(|state| {
+                if state.replay == event.dwExtraInfo {
+                    state.replay = 0;
+                }
+            });
+        } else if event.dwExtraInfo != OUR_INPUT && (interrupt(event) || key(event, w.0 as u32)) {
             return LRESULT(1);
         }
     }
     unsafe { CallNextHookEx(None, code, w, l) }
 }
 
+// SendInput appends to the input stream. Move any events already ahead of our
+// replay to its tail too, so (for example) a queued key-up cannot overtake its
+// replayed key-down. Keep only the tag of the last event, not an input buffer.
+fn replay(inputs: &mut [INPUT]) -> bool {
+    let tag = STATE.with_borrow_mut(|state| {
+        state.replay_serial = (state.replay_serial + 1) & !REPLAY_MASK;
+        state.replay = REPLAY_TAG | state.replay_serial;
+        state.replay
+    });
+    inputs.last_mut().unwrap().Anonymous.ki.dwExtraInfo = tag;
+    let sent = send(inputs);
+    if !sent {
+        STATE.with_borrow_mut(|state| state.replay = 0);
+    }
+    sent
+}
+
+fn interrupt(event: &KBDLLHOOKSTRUCT) -> bool {
+    let count = STATE.with_borrow_mut(|state| {
+        if state.replay != 0 {
+            return Some(0);
+        }
+        if event.vkCode == u32::from(VK_TAB.0) && event.flags.contains(LLKHF_UP) && state.tab_held {
+            return None;
+        }
+        let mut lookup = state.lookup.take()?;
+        let pending = lookup.replayable(state) && lookup.probe.poll() != Some(true);
+        state.lookup = Some(lookup);
+        if !pending {
+            return None;
+        }
+        state.cancel();
+        Some(if std::mem::take(&mut state.tab_held) {
+            1
+        } else {
+            2
+        })
+    });
+    let Some(count) = count else { return false };
+    let [down, up] = pair(VK_TAB);
+    let mut inputs = [down, up, down];
+    inputs[count] = original_input(event);
+    replay(&mut inputs[..=count])
+}
+
+fn original_input(event: &KBDLLHOOKSTRUCT) -> INPUT {
+    let key = VIRTUAL_KEY(event.vkCode as u16);
+    let mut result = input(key, event.flags.contains(LLKHF_UP));
+    let ki = unsafe { &mut result.Anonymous.ki };
+    ki.wScan = event.scanCode as u16;
+    if key == VK_PACKET {
+        ki.wVk = VIRTUAL_KEY(0);
+        ki.dwFlags |= KEYEVENTF_UNICODE;
+    } else {
+        if event.flags.contains(LLKHF_EXTENDED) {
+            ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if event.scanCode != 0 && !event.flags.contains(LLKHF_INJECTED) {
+            ki.dwFlags |= KEYEVENTF_SCANCODE;
+        }
+    }
+    result
+}
+
 fn key(event: &KBDLLHOOKSTRUCT, message: u32) -> bool {
     let key = VIRTUAL_KEY(event.vkCode as u16);
     STATE.with_borrow_mut(|state| {
         if matches!(message, WM_KEYUP | WM_SYSKEYUP) {
-            if key == VK_TAB && std::mem::take(&mut state.tab_held) {
-                if unsafe { PostMessageW(state.window, READY, WPARAM(0), LPARAM(0)) }.is_err() {
-                    state.tab = None;
-                }
-                return true;
-            }
-            return false;
+            return key == VK_TAB && std::mem::take(&mut state.tab_held);
         }
         let current = target();
         if current != state.target {
             state.cancel();
             state.target = current;
         }
-        if key == VK_TAB && state.tab_held && !down(VK_SHIFT) {
+        if key == VK_TAB && state.tab_held {
             return true;
         }
         state.revision = state.revision.wrapping_add(1);
@@ -306,13 +409,14 @@ fn key(event: &KBDLLHOOKSTRUCT, message: u32) -> bool {
             if let Some(name) = state.candidate.tab()
                 && !down(VK_SHIFT)
                 && !state.closing
-                && state.tab.is_none()
                 && state.lookup.is_none()
                 && state.paste.is_none()
+                && unsafe { SetTimer(state.window, TIMER, 10, None) } != 0
             {
                 let initial_caret = caret(current);
-                if let Some(result) = resolve(&name) {
-                    state.tab = Some(Lookup {
+                if let Some((probe, result)) = resolve(&name) {
+                    state.lookup = Some(Lookup {
+                        probe,
                         name,
                         target: current,
                         revision: state.revision,
@@ -405,16 +509,21 @@ fn report(target: Target, failure: Failure) {
     });
 }
 
-fn resolve(name: &str) -> Option<Receiver<Action>> {
+fn resolve(name: &str) -> Option<(Probe, Receiver<Action>)> {
     let home = PathBuf::from(std::env::var_os("USERPROFILE")?);
     let prefix = name.to_owned();
-    let (resolved, decision) = std::sync::mpsc::sync_channel(0);
+    let (resolved, decision) = std::sync::mpsc::channel();
     let (sender, result) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .spawn(move || {
             let skills = super::super::skills::snapshot(&home);
             let decision = trigger::decide(&prefix, skills.iter().map(|skill| &skill.name));
-            if decision == Decision::Pass || resolved.send(()).is_err() {
+            if decision == Decision::Pass {
+                let _ = resolved.send(None);
+                return;
+            }
+            let (approve, approved) = std::sync::mpsc::channel();
+            if resolved.send(Some(approve)).is_err() || approved.recv().is_err() {
                 return;
             }
             let action = match decision {
@@ -433,9 +542,17 @@ fn resolve(name: &str) -> Option<Receiver<Action>> {
             let _ = sender.send(action);
         })
         .ok()?;
-    // Keep the original Tab in order on a miss or a slow discovery probe.
-    decision.recv_timeout(Duration::from_millis(35)).ok()?;
-    Some(result)
+    Some((wait_probe(decision, Duration::from_millis(35))?, result))
+}
+
+fn wait_probe(decision: Receiver<Match>, budget: Duration) -> Option<Probe> {
+    use std::sync::mpsc::RecvTimeoutError;
+
+    match decision.recv_timeout(budget) {
+        Ok(Some(approve)) => approve.send(()).ok().map(|()| Probe::Approved),
+        Ok(None) | Err(RecvTimeoutError::Disconnected) => None,
+        Err(RecvTimeoutError::Timeout) => Some(Probe::Pending(decision)),
+    }
 }
 
 pub(crate) fn open_skill_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
@@ -602,15 +719,57 @@ pub(super) fn can_quit() -> bool {
     STATE.with_borrow_mut(|state| {
         state.closing = true;
         state.cancel();
-        if let Some(tab) = state.tab.take() {
-            state.lookup = Some(tab);
-            unsafe { SetTimer(state.window, TIMER, 10, None) };
+        if state
+            .lookup
+            .as_ref()
+            .is_some_and(|lookup| !matches!(lookup.probe, Probe::Approved))
+        {
+            state.lookup = None; // Discovery alone owns no temporary files.
         }
         if let Some(paste) = &mut state.paste {
             paste.deadline = Instant::now();
         }
         state.lookup.is_none() && state.paste.is_none()
     })
+}
+
+fn poll_lookup() -> Option<Lookup> {
+    let (lookup, tabs) = STATE.with_borrow_mut(|state| {
+        let Some(mut lookup) = state.lookup.take() else {
+            return (None, 0);
+        };
+        if !state.is_current(lookup.target, lookup.revision) {
+            // Stop requesting preparation, but keep draining this worker. A
+            // blocked discovery must not launch another worker on each Tab.
+            if matches!(lookup.probe, Probe::Pending(_)) {
+                lookup.probe = Probe::Abandoned;
+            }
+            return (Some(lookup), 0);
+        }
+        match lookup.probe.poll() {
+            Some(false) => {
+                let tabs = if lookup.replayable(state) {
+                    if std::mem::take(&mut state.tab_held) {
+                        1
+                    } else {
+                        2
+                    }
+                } else {
+                    0
+                };
+                (None, tabs)
+            }
+            Some(true) if !state.tab_held => (Some(lookup), 0),
+            _ => {
+                state.lookup = Some(lookup);
+                (None, 0)
+            }
+        }
+    });
+    if tabs != 0 {
+        replay(&mut pair(VK_TAB)[..tabs]);
+    }
+    lookup
 }
 
 pub(super) fn message(window: HWND, message: u32, w: WPARAM) -> bool {
@@ -624,16 +783,8 @@ pub(super) fn message(window: HWND, message: u32, w: WPARAM) -> bool {
                 }
             });
         }
-        READY => {
-            STATE.with_borrow_mut(|state| {
-                if let Some(tab) = state.tab.take() {
-                    state.lookup = Some(tab);
-                }
-            });
-            unsafe { SetTimer(window, TIMER, 10, None) };
-        }
         WM_TIMER if w.0 == TIMER => {
-            if let Some(lookup) = STATE.with_borrow_mut(|state| state.lookup.take()) {
+            if let Some(lookup) = poll_lookup() {
                 match lookup.result.try_recv() {
                     Ok(Action::Replace(Ok(delivery))) => {
                         let zip = matches!(delivery, Delivery::Zip(_));
@@ -716,6 +867,52 @@ pub(super) fn message(window: HWND, message: u32, w: WPARAM) -> bool {
         _ => return false,
     }
     true
+}
+
+#[test]
+fn slow_exact_match_becomes_dispatchable_once() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("review");
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("SKILL.md"), b"review content").unwrap();
+    let skill = super::super::skills::Skill {
+        name: "review".into(),
+        path: path.canonicalize().unwrap(),
+    };
+    let (decision, probe) = std::sync::mpsc::channel();
+    let (action, result) = std::sync::mpsc::channel();
+    let probe = wait_probe(probe, Duration::ZERO).expect("budget expiry is not a miss");
+    STATE.with_borrow_mut(|state| {
+        state.tab_held = true;
+        state.lookup = Some(Lookup {
+            probe,
+            result,
+            name: "review".into(),
+            target: Target::default(),
+            revision: 0,
+            caret: None,
+        });
+    });
+    assert!(poll_lookup().is_none());
+    STATE.with_borrow_mut(|state| state.tab_held = false);
+    assert!(poll_lookup().is_none());
+    let (approve, approved) = std::sync::mpsc::channel();
+    decision.send(Some(approve)).unwrap();
+    assert!(approved.try_recv().is_err());
+    action
+        .send(Action::Replace(super::super::replace::prepare(
+            home.path(),
+            &skill,
+            open_skill_file,
+        )))
+        .unwrap();
+    let lookup = poll_lookup().expect("dispatch the late match");
+    assert_eq!(approved.try_recv(), Ok(()));
+    assert!(matches!(
+        lookup.result.try_recv(),
+        Ok(Action::Replace(Ok(Delivery::Inline(_))))
+    ));
+    assert!(poll_lookup().is_none());
 }
 
 #[test]
