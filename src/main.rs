@@ -5,9 +5,9 @@ pub(crate) mod windows;
 #[cfg(windows)]
 mod ui;
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 pub(crate) mod replace;
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 pub(crate) mod skills;
 #[cfg(any(windows, test))]
 mod trigger;
@@ -41,6 +41,10 @@ The first start enables login startup unless you have already disabled it.
 Run cliparcel autostart --help to change this preference.
 To stop it, run cliparcel stop or right-click Cliparcel in the Windows notification
 area and choose Quit. Look in the overflow area if the icon is hidden.
+
+In your message, type a colon and a Skill name, such as :review, then press Tab.
+Tab completes a partial name first. On an exact match it replaces the trigger;
+you still decide when to send the message.
 
 Set delivery mode in %USERPROFILE%\\.cliparcel\\config.toml. Cliparcel reads it
 on each replace. Without a setting, inline pastes a manifest and the files.
@@ -93,7 +97,7 @@ Examples:
 pub(crate) fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let args: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap_or("")).collect();
-    let result = match args.as_slice() {
+    let result: Result<&str, Box<dyn std::error::Error>> = match args.as_slice() {
         [] | ["-h" | "--help"] => Ok(HELP),
         ["start", "-h" | "--help"] => Ok(START_HELP),
         ["stop", "-h" | "--help"] => Ok(STOP_HELP),
