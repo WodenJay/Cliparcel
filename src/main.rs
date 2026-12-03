@@ -39,6 +39,10 @@ Run cliparcel autostart --help to change this preference.
 To stop it, run cliparcel stop or right-click Cliparcel in the Windows notification
 area and choose Quit. Look in the overflow area if the icon is hidden.
 
+In your message, type a colon and a Skill name, such as :review, then press Tab.
+Tab completes a partial name first. On an exact match it replaces the trigger;
+you still decide when to send the message.
+
 Set delivery mode in %USERPROFILE%\\.cliparcel\\config.toml. Cliparcel reads it
 on each replace. Without a setting, inline pastes a manifest and the files.
 Use \"zip\" to paste one archive instead. Per-Skill mode overrides default_mode:
