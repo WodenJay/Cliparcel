@@ -7,7 +7,10 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
 
-use super::super::{replace::Inline, trigger::Candidate};
+use super::super::{
+    replace::Inline,
+    trigger::{self, Candidate, Decision},
+};
 
 use super::clipboard::{Clipboard, Data};
 
@@ -25,21 +28,32 @@ struct State {
     revision: u64,
     candidate: Candidate,
     tab: Option<(String, Target, u64)>,
+    tab_held: bool,
     lookup: Option<Lookup>,
     paste: Option<Paste>,
     closing: bool,
 }
 
 impl State {
+    fn is_current(&self, target: Target, revision: u64) -> bool {
+        self.target == target && self.revision == revision
+    }
+
     fn cancel(&mut self) {
         self.candidate.clear();
         self.revision = self.revision.wrapping_add(1);
     }
 }
 
+enum Action {
+    Pass,
+    Complete(String), // An empty suffix keeps the current candidate unchanged.
+    Replace(Inline),
+}
+
 struct Lookup {
-    result: Receiver<Option<Inline>>,
-    trigger_len: usize,
+    result: Receiver<Option<Action>>,
+    name: String,
     target: Target,
     revision: u64,
 }
@@ -135,7 +149,7 @@ fn active(expected: Target, revision: u64) -> bool {
         && target() == expected
         && !modifiers()
         && !down(VK_SHIFT)
-        && STATE.with_borrow(|state| state.revision == revision)
+        && STATE.with_borrow(|state| state.is_current(expected, revision))
 }
 
 fn down(key: VIRTUAL_KEY) -> bool {
@@ -174,13 +188,8 @@ unsafe extern "system" fn focus_changed(
     _: u32,
     _: u32,
 ) {
-    let current = target();
-    STATE.with_borrow_mut(|state| {
-        if current != state.target {
-            state.cancel();
-            state.target = current;
-        }
-    });
+    // WinEvents are queued: focus may already be back at the original target.
+    STATE.with_borrow_mut(State::cancel);
 }
 
 unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -209,7 +218,7 @@ fn key(event: &KBDLLHOOKSTRUCT, message: u32) -> bool {
     let key = VIRTUAL_KEY(event.vkCode as u16);
     STATE.with_borrow_mut(|state| {
         if matches!(message, WM_KEYUP | WM_SYSKEYUP) {
-            if key == VK_TAB && state.tab.is_some() {
+            if key == VK_TAB && std::mem::take(&mut state.tab_held) {
                 if unsafe { PostMessageW(state.window, READY, WPARAM(0), LPARAM(0)) }.is_err() {
                     state.tab = None;
                 }
@@ -222,7 +231,7 @@ fn key(event: &KBDLLHOOKSTRUCT, message: u32) -> bool {
             state.cancel();
             state.target = current;
         }
-        if key == VK_TAB && state.tab.is_some() {
+        if key == VK_TAB && state.tab_held && !down(VK_SHIFT) {
             return true;
         }
         state.revision = state.revision.wrapping_add(1);
@@ -238,18 +247,32 @@ fn key(event: &KBDLLHOOKSTRUCT, message: u32) -> bool {
                     | VK_RMENU
                     | VK_LWIN
                     | VK_RWIN
+                    | VK_LEFT
+                    | VK_RIGHT
+                    | VK_UP
+                    | VK_DOWN
+                    | VK_HOME
+                    | VK_END
+                    | VK_PRIOR
+                    | VK_NEXT
+                    | VK_DELETE
+                    | VK_INSERT
             )
         {
             state.candidate.clear();
         } else if key == VK_TAB {
             if let Some(name) = state.candidate.tab()
                 && !down(VK_SHIFT)
+                && state.tab.is_none()
                 && state.lookup.is_none()
                 && state.paste.is_none()
             {
                 state.tab = Some((name, current, state.revision));
+                state.tab_held = true;
                 return true;
             }
+        } else if key == VK_BACK {
+            state.candidate.backspace();
         } else if !matches!(key, VK_SHIFT | VK_LSHIFT | VK_RSHIFT) {
             if let Some(c) = character(event, current.0) {
                 state.candidate.typed(c);
@@ -307,21 +330,53 @@ fn prepare() {
     if !active(target, revision) {
         return;
     }
-    let trigger_len = name.len() + 1;
+    let prefix = name.clone();
     let (sender, result) = std::sync::mpsc::channel();
     let _ = std::thread::Builder::new().spawn(move || {
-        let inline = std::env::var_os("USERPROFILE")
-            .and_then(|home| super::super::replace::prepare(&PathBuf::from(home), &name));
-        let _ = sender.send(inline);
+        let action = std::env::var_os("USERPROFILE").map_or(Some(Action::Pass), |home| {
+            let home = PathBuf::from(home);
+            match trigger::decide(&prefix, super::super::skills::names(&home)) {
+                Decision::Pass => Some(Action::Pass),
+                Decision::Keep => Some(Action::Complete(String::new())),
+                Decision::Complete(suffix) => Some(Action::Complete(suffix)),
+                Decision::Replace => {
+                    super::super::replace::prepare(&home, &prefix).map(Action::Replace)
+                }
+            }
+        });
+        let _ = sender.send(action);
     });
     STATE.with_borrow_mut(|state| {
         state.lookup = Some(Lookup {
             result,
-            trigger_len,
+            name,
             target,
             revision,
         })
     });
+}
+
+fn complete(lookup: Lookup, suffix: &str) {
+    let inputs: Vec<_> = suffix
+        .encode_utf16()
+        .flat_map(|unit| {
+            [false, true].map(|up| {
+                let mut event = input(VIRTUAL_KEY(0), up);
+                unsafe {
+                    event.Anonymous.ki.wScan = unit;
+                    event.Anonymous.ki.dwFlags |= KEYEVENTF_UNICODE;
+                }
+                event
+            })
+        })
+        .collect();
+    if active(lookup.target, lookup.revision) && (inputs.is_empty() || send(&inputs)) {
+        STATE.with_borrow_mut(|state| {
+            if state.is_current(lookup.target, lookup.revision) {
+                state.candidate.resume(lookup.name, suffix);
+            }
+        });
+    }
 }
 
 fn begin(window: HWND, lookup: Lookup, inline: Inline) {
@@ -356,7 +411,7 @@ fn begin(window: HWND, lookup: Lookup, inline: Inline) {
     };
     drop(lock);
     STATE.with_borrow_mut(|state| state.paste = Some(paste));
-    let inputs: Vec<_> = (0..lookup.trigger_len)
+    let inputs: Vec<_> = (0..=lookup.name.len())
         .flat_map(|_| pair(VK_BACK))
         .chain(paste_keys())
         .collect();
@@ -419,8 +474,11 @@ pub(super) fn message(window: HWND, message: u32, w: WPARAM) -> bool {
         WM_TIMER if w.0 == TIMER => {
             if let Some(lookup) = STATE.with_borrow_mut(|state| state.lookup.take()) {
                 match lookup.result.try_recv() {
-                    Ok(Some(inline)) => begin(window, lookup, inline),
-                    Ok(None) | Err(TryRecvError::Disconnected)
+                    Ok(Some(Action::Replace(inline))) if active(lookup.target, lookup.revision) => {
+                        begin(window, lookup, inline)
+                    }
+                    Ok(Some(Action::Complete(suffix))) => complete(lookup, &suffix),
+                    Ok(Some(Action::Pass)) | Err(TryRecvError::Disconnected)
                         if active(lookup.target, lookup.revision) =>
                     {
                         send(&pair(VK_TAB));
@@ -475,4 +533,21 @@ pub(super) fn message(window: HWND, message: u32, w: WPARAM) -> bool {
         _ => return false,
     }
     true
+}
+
+#[test]
+fn delayed_lookup_is_stale_after_cancellation_or_target_change() {
+    let original = HWND::default();
+    let other = HWND(std::ptr::dangling_mut());
+    let mut state = State {
+        target: (original, original),
+        ..Default::default()
+    };
+    let (target, revision) = (state.target, state.revision);
+    assert!(state.is_current(target, revision));
+    state.target = (original, other);
+    assert!(!state.is_current(target, revision));
+    state.cancel();
+    state.target = target;
+    assert!(!state.is_current(target, revision));
 }

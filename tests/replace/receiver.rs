@@ -86,12 +86,18 @@ impl Receiver {
     }
 
     pub(super) fn reset(&self) {
+        self.reset_before("left");
+    }
+
+    pub(super) fn reset_before(&self, left: &str) {
+        let text = windows::core::HSTRING::from(format!("{left}RIGHT"));
+        let caret = left.encode_utf16().count();
         unsafe {
-            SetWindowTextW(self.edit, w!("leftRIGHT")).unwrap();
-            SendMessageW(self.edit, EM_SETSEL, WPARAM(4), LPARAM(4));
+            SetWindowTextW(self.edit, &text).unwrap();
+            SendMessageW(self.edit, EM_SETSEL, WPARAM(caret), LPARAM(caret as isize));
         }
         OBSERVED.with_borrow_mut(|state| state.pastes.clear());
-        self.wait(|| self.selection() == (4, 4));
+        self.wait(|| self.selection() == (caret as u32, caret as u32));
     }
 
     pub(super) fn text(&self) -> String {
@@ -170,7 +176,24 @@ impl Receiver {
     }
 
     pub(super) fn tab(&self) {
-        self.send(&[input(VK_TAB, false), input(VK_TAB, true)]);
+        self.keys(&[VK_TAB]);
+    }
+
+    pub(super) fn keys(&self, keys: &[VIRTUAL_KEY]) {
+        let inputs: Vec<_> = keys
+            .iter()
+            .flat_map(|&key| [input(key, false), input(key, true)])
+            .collect();
+        self.send(&inputs);
+    }
+
+    pub(super) fn shift_tab(&self) {
+        self.send(&[
+            input(VK_SHIFT, false),
+            input(VK_TAB, false),
+            input(VK_TAB, true),
+            input(VK_SHIFT, true),
+        ]);
     }
 
     pub(super) fn paste(&self) {
