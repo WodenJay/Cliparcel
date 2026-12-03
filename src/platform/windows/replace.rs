@@ -361,6 +361,7 @@ fn begin(window: HWND, lookup: Lookup, inline: Inline) {
         }
         return;
     }
+    drop(lock); // Windows commits the new clipboard sequence on close.
     let sequence = unsafe { GetClipboardSequenceNumber() };
     let paste = Paste {
         target: lookup.target,
@@ -372,7 +373,6 @@ fn begin(window: HWND, lookup: Lookup, inline: Inline) {
         read: false,
         deadline: Instant::now() + LIMIT,
     };
-    drop(lock);
     STATE.with_borrow_mut(|state| state.paste = Some(paste));
     let inputs: Vec<_> = (0..lookup.trigger_len)
         .flat_map(|_| pair(VK_BACK))
@@ -407,10 +407,10 @@ fn advance(window: HWND, mut paste: Paste) -> Option<Paste> {
         && lock.publish_delayed(next.format)
     {
         paste.current = next;
+        drop(lock);
         paste.sequence = unsafe { GetClipboardSequenceNumber() };
         paste.read = false;
         paste.deadline = Instant::now() + LIMIT;
-        drop(lock);
         return Some(paste);
     }
     lock.restore(&mut paste.saved);
