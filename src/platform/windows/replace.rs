@@ -323,7 +323,22 @@ fn owned(window: HWND, sequence: u32) -> bool {
     unsafe { GetClipboardOwner() == Ok(window) && GetClipboardSequenceNumber() == sequence }
 }
 
+fn stage(n: usize) {
+    #[cfg(test)]
+    if let Ok(window) = unsafe { FindWindowW(super::CLASS, super::TITLE) } {
+        let _ = unsafe {
+            SetPropW(
+                window,
+                windows::core::w!("Cliparcel.Acceptance.Stage"),
+                HANDLE(n as _),
+            )
+        };
+    }
+    let _ = n;
+}
+
 fn prepare() {
+    stage(1);
     let Some((name, target, revision)) = STATE.with_borrow_mut(|state| state.tab.take()) else {
         return;
     };
@@ -380,18 +395,21 @@ fn complete(lookup: Lookup, suffix: &str) {
 }
 
 fn begin(window: HWND, lookup: Lookup, inline: Inline) {
+    stage(2);
     let Some((text, files)) = Data::delivery(inline) else {
         return;
     };
     let Some(lock) = Clipboard::open(window) else {
         return;
     };
+    stage(3);
     let Some(mut saved) = lock.snapshot() else {
         return;
     };
     if !active(lookup.target, lookup.revision) {
         return;
     }
+    stage(4);
     if !lock.publish_delayed(text.format) {
         if unsafe { GetClipboardOwner() } == Ok(window) {
             lock.restore(&mut saved);
@@ -415,7 +433,13 @@ fn begin(window: HWND, lookup: Lookup, inline: Inline) {
         .flat_map(|_| pair(VK_BACK))
         .chain(paste_keys())
         .collect();
+    stage(5);
     if !active(lookup.target, lookup.revision) || !owned(window, sequence) || !send(&inputs) {
+        stage(if active(lookup.target, lookup.revision) {
+            7
+        } else {
+            6
+        });
         STATE.with_borrow_mut(|state| state.paste.as_mut().unwrap().deadline = Instant::now());
     }
 }
