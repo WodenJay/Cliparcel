@@ -2,9 +2,9 @@
 #[path = "platform/windows/mod.rs"]
 pub(crate) mod windows;
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 pub(crate) mod replace;
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 pub(crate) mod skills;
 #[cfg(any(windows, test))]
 mod trigger;
@@ -94,7 +94,7 @@ Examples:
 pub(crate) fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let args: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap_or("")).collect();
-    let result = match args.as_slice() {
+    let result: Result<&str, Box<dyn std::error::Error>> = match args.as_slice() {
         [] | ["-h" | "--help"] => Ok(HELP),
         ["start", "-h" | "--help"] => Ok(START_HELP),
         ["stop", "-h" | "--help"] => Ok(STOP_HELP),
