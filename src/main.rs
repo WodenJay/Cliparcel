@@ -2,6 +2,13 @@
 #[path = "platform/windows/mod.rs"]
 mod windows;
 
+#[cfg(any(windows, test))]
+mod replace;
+#[cfg(any(windows, test))]
+mod skills;
+#[cfg(any(windows, test))]
+mod trigger;
+
 use std::process::ExitCode;
 
 const HELP: &str = "Control Cliparcel on the Windows desktop.

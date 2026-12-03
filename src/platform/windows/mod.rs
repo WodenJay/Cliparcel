@@ -1,3 +1,6 @@
+mod clipboard;
+mod replace;
+
 use std::os::windows::ffi::OsStrExt;
 use std::time::{Duration, Instant};
 
@@ -141,9 +144,11 @@ pub(crate) fn run() -> Result<()> {
         }
         icon.Anonymous.uVersion = NOTIFYICON_VERSION_4;
         let result = if Shell_NotifyIconW(NIM_SETVERSION, &icon).as_bool() {
-            SetWindowTextW(window, TITLE)
-                .map_err(Into::into)
-                .and_then(|()| message_loop())
+            (|| -> Result<()> {
+                let _listener = replace::Listener::install(window, instance)?;
+                SetWindowTextW(window, TITLE)?;
+                message_loop()
+            })()
         } else {
             Err("Windows did not configure the tray icon.".into())
         };
@@ -183,6 +188,9 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if replace::message(window, message, wparam) {
+        return LRESULT(0);
+    }
     unsafe {
         match message {
             WM_CLOSE => {

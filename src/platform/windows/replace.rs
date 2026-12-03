@@ -1,0 +1,452 @@
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::*;
+use windows::Win32::System::DataExchange::*;
+use windows::Win32::UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
+
+use super::super::{replace::Inline, trigger::Candidate};
+
+use super::clipboard::{Clipboard, Data};
+
+const READY: u32 = WM_APP + 2;
+const TIMER: usize = 1;
+const OUR_INPUT: usize = 0x4350_4152;
+const LIMIT: Duration = Duration::from_secs(2);
+
+type Target = (HWND, HWND);
+
+#[derive(Default)]
+struct State {
+    window: HWND,
+    target: Target,
+    revision: u64,
+    candidate: Candidate,
+    tab: Option<(String, Target, u64)>,
+    lookup: Option<Lookup>,
+    paste: Option<Paste>,
+}
+
+impl State {
+    fn cancel(&mut self) {
+        self.candidate.clear();
+        self.revision = self.revision.wrapping_add(1);
+    }
+}
+
+struct Lookup {
+    result: Receiver<Option<Inline>>,
+    trigger_len: usize,
+    target: Target,
+    revision: u64,
+}
+
+struct Paste {
+    target: Target,
+    revision: u64,
+    saved: Vec<Data>,
+    current: Data,
+    next: Option<Data>,
+    sequence: u32,
+    read: bool,
+    deadline: Instant,
+}
+
+thread_local! { static STATE: RefCell<State> = RefCell::default(); }
+
+pub(super) struct Listener(HHOOK, HHOOK, HWINEVENTHOOK, HWINEVENTHOOK);
+impl Listener {
+    pub(super) fn install(window: HWND, instance: HINSTANCE) -> windows::core::Result<Self> {
+        STATE.with_borrow_mut(|state| state.window = window);
+        unsafe {
+            let mut hooks = Self(
+                HHOOK::default(),
+                HHOOK::default(),
+                HWINEVENTHOOK::default(),
+                HWINEVENTHOOK::default(),
+            );
+            hooks.0 = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), instance, 0)?;
+            hooks.1 = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), instance, 0)?;
+            hooks.2 = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(focus_changed),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            );
+            hooks.3 = SetWinEventHook(
+                EVENT_OBJECT_FOCUS,
+                EVENT_OBJECT_FOCUS,
+                None,
+                Some(focus_changed),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            );
+            if hooks.2.is_invalid() || hooks.3.is_invalid() {
+                return Err(windows::core::Error::from_win32());
+            }
+            Ok(hooks)
+        }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = UnhookWindowsHookEx(self.0);
+            let _ = UnhookWindowsHookEx(self.1);
+            let _ = UnhookWinEvent(self.2);
+            let _ = UnhookWinEvent(self.3);
+        }
+        let (window, paste) = STATE.with_borrow_mut(|state| (state.window, state.paste.take()));
+        if let Some(mut paste) = paste
+            && let Some(lock) = Clipboard::open(window)
+            && owned(window, paste.sequence)
+        {
+            lock.restore(&mut paste.saved);
+        }
+    }
+}
+
+fn target() -> Target {
+    unsafe {
+        let window = GetForegroundWindow();
+        let thread = GetWindowThreadProcessId(window, None);
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if thread != 0 && GetGUIThreadInfo(thread, &mut info).is_ok() {
+            (window, info.hwndFocus)
+        } else {
+            (HWND::default(), HWND::default())
+        }
+    }
+}
+
+fn active(expected: Target, revision: u64) -> bool {
+    !expected.1.is_invalid()
+        && target() == expected
+        && !modifiers()
+        && !down(VK_SHIFT)
+        && STATE.with_borrow(|state| state.revision == revision)
+}
+
+fn down(key: VIRTUAL_KEY) -> bool {
+    unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 }
+}
+
+fn modifiers() -> bool {
+    [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+        .into_iter()
+        .any(down)
+}
+
+fn character(event: &KBDLLHOOKSTRUCT, window: HWND) -> Option<char> {
+    let mut keys = [0; 256];
+    if down(VK_SHIFT) {
+        keys[VK_SHIFT.0 as usize] = 0x80;
+    }
+    keys[VK_CAPITAL.0 as usize] = unsafe { GetKeyState(VK_CAPITAL.0.into()) as u8 & 1 };
+    let mut result = [0; 8];
+    let len = unsafe {
+        let layout = GetKeyboardLayout(GetWindowThreadProcessId(window, None));
+        // Do not alter the target keyboard layout's dead-key state.
+        ToUnicodeEx(event.vkCode, event.scanCode, &keys, &mut result, 4, layout)
+    };
+    (len == 1)
+        .then(|| char::from_u32(result[0].into()))
+        .flatten()
+}
+
+unsafe extern "system" fn focus_changed(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    let current = target();
+    STATE.with_borrow_mut(|state| {
+        if current != state.target {
+            state.cancel();
+            state.target = current;
+        }
+    });
+}
+
+unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32
+        && matches!(
+            w.0 as u32,
+            WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN | WM_XBUTTONDOWN
+        )
+    {
+        STATE.with_borrow_mut(State::cancel);
+    }
+    unsafe { CallNextHookEx(None, code, w, l) }
+}
+
+unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let event = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
+        if event.dwExtraInfo != OUR_INPUT && key(event, w.0 as u32) {
+            return LRESULT(1);
+        }
+    }
+    unsafe { CallNextHookEx(None, code, w, l) }
+}
+
+fn key(event: &KBDLLHOOKSTRUCT, message: u32) -> bool {
+    let key = VIRTUAL_KEY(event.vkCode as u16);
+    STATE.with_borrow_mut(|state| {
+        if matches!(message, WM_KEYUP | WM_SYSKEYUP) {
+            if key == VK_TAB && state.tab.is_some() {
+                if unsafe { PostMessageW(state.window, READY, WPARAM(0), LPARAM(0)) }.is_err() {
+                    state.tab = None;
+                }
+                return true;
+            }
+            return false;
+        }
+        let current = target();
+        if current != state.target {
+            state.cancel();
+            state.target = current;
+        }
+        if key == VK_TAB && state.tab.is_some() {
+            return true;
+        }
+        state.revision = state.revision.wrapping_add(1);
+        if current.1.is_invalid()
+            || modifiers()
+            || matches!(
+                key,
+                VK_CONTROL
+                    | VK_LCONTROL
+                    | VK_RCONTROL
+                    | VK_MENU
+                    | VK_LMENU
+                    | VK_RMENU
+                    | VK_LWIN
+                    | VK_RWIN
+            )
+        {
+            state.candidate.clear();
+        } else if key == VK_TAB {
+            if let Some(name) = state.candidate.tab()
+                && !down(VK_SHIFT)
+                && state.lookup.is_none()
+                && state.paste.is_none()
+            {
+                state.tab = Some((name, current, state.revision));
+                return true;
+            }
+        } else if !matches!(key, VK_SHIFT | VK_LSHIFT | VK_RSHIFT) {
+            if let Some(c) = character(event, current.0) {
+                state.candidate.typed(c);
+            } else {
+                state.candidate.clear();
+            }
+        }
+        false
+    })
+}
+
+fn pair(key: VIRTUAL_KEY) -> [INPUT; 2] {
+    [input(key, false), input(key, true)]
+}
+
+fn input(key: VIRTUAL_KEY, up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: key,
+                dwFlags: if up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    KEYBD_EVENT_FLAGS(0)
+                },
+                dwExtraInfo: OUR_INPUT,
+                ..Default::default()
+            },
+        },
+    }
+}
+
+fn paste_keys() -> [INPUT; 4] {
+    [
+        input(VK_CONTROL, false),
+        input(VK_V, false),
+        input(VK_V, true),
+        input(VK_CONTROL, true),
+    ]
+}
+
+fn send(inputs: &[INPUT]) -> bool {
+    unsafe { SendInput(inputs, size_of::<INPUT>() as i32) as usize == inputs.len() }
+}
+
+fn owned(window: HWND, sequence: u32) -> bool {
+    unsafe { GetClipboardOwner() == Ok(window) && GetClipboardSequenceNumber() == sequence }
+}
+
+fn prepare() {
+    let Some((name, target, revision)) = STATE.with_borrow_mut(|state| state.tab.take()) else {
+        return;
+    };
+    if !active(target, revision) {
+        return;
+    }
+    let trigger_len = name.len() + 1;
+    let (sender, result) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new().spawn(move || {
+        let inline = std::env::var_os("USERPROFILE")
+            .and_then(|home| super::super::replace::prepare(&PathBuf::from(home), &name));
+        let _ = sender.send(inline);
+    });
+    STATE.with_borrow_mut(|state| {
+        state.lookup = Some(Lookup {
+            result,
+            trigger_len,
+            target,
+            revision,
+        })
+    });
+}
+
+fn begin(window: HWND, lookup: Lookup, inline: Inline) {
+    let Some((text, files)) = Data::delivery(inline) else {
+        return;
+    };
+    let Some(lock) = Clipboard::open(window) else {
+        return;
+    };
+    let Some(mut saved) = lock.snapshot() else {
+        return;
+    };
+    if !active(lookup.target, lookup.revision) {
+        return;
+    }
+    if !lock.publish_delayed(text.format) {
+        if unsafe { GetClipboardOwner() } == Ok(window) {
+            lock.restore(&mut saved);
+        }
+        return;
+    }
+    let paste = Paste {
+        target: lookup.target,
+        revision: lookup.revision,
+        saved,
+        current: text,
+        next: Some(files),
+        sequence: unsafe { GetClipboardSequenceNumber() },
+        read: false,
+        deadline: Instant::now() + LIMIT,
+    };
+    drop(lock);
+    STATE.with_borrow_mut(|state| state.paste = Some(paste));
+    let inputs: Vec<_> = (0..lookup.trigger_len)
+        .flat_map(|_| pair(VK_BACK))
+        .chain(paste_keys())
+        .collect();
+    if !active(lookup.target, lookup.revision) || !send(&inputs) {
+        STATE.with_borrow_mut(|state| state.paste.as_mut().unwrap().deadline = Instant::now());
+    }
+}
+
+fn advance(window: HWND, mut paste: Paste) -> Option<Paste> {
+    let expired = Instant::now() >= paste.deadline;
+    if !paste.read && !expired {
+        return Some(paste);
+    }
+    // Opening successfully here establishes that the renderer's client released the clipboard.
+    let Some(lock) = Clipboard::open(window) else {
+        return Some(paste);
+    };
+    if !owned(window, paste.sequence) {
+        return None; // Never empty a newer user copy.
+    }
+    if paste.read
+        && active(paste.target, paste.revision)
+        && let Some(next) = paste.next.take()
+        && lock.publish_delayed(next.format)
+    {
+        paste.current = next;
+        paste.sequence = unsafe { GetClipboardSequenceNumber() };
+        paste.read = false;
+        paste.deadline = Instant::now() + LIMIT;
+        drop(lock);
+        return Some(paste);
+    }
+    lock.restore(&mut paste.saved);
+    None
+}
+
+pub(super) fn message(window: HWND, message: u32, w: WPARAM) -> bool {
+    match message {
+        READY => {
+            prepare();
+            unsafe { SetTimer(window, TIMER, 10, None) };
+        }
+        WM_TIMER if w.0 == TIMER => {
+            if let Some(lookup) = STATE.with_borrow_mut(|state| state.lookup.take()) {
+                match lookup.result.try_recv() {
+                    Ok(Some(inline)) => begin(window, lookup, inline),
+                    Ok(None) | Err(TryRecvError::Disconnected)
+                        if active(lookup.target, lookup.revision) =>
+                    {
+                        send(&pair(VK_TAB));
+                    }
+                    Err(TryRecvError::Empty) => {
+                        STATE.with_borrow_mut(|state| state.lookup = Some(lookup))
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(paste) = STATE.with_borrow_mut(|state| state.paste.take()) {
+                let was_file_pending = paste.next.is_some();
+                let paste = advance(window, paste);
+                let send_file = paste
+                    .as_ref()
+                    .is_some_and(|paste| was_file_pending && paste.next.is_none());
+                let expected = paste.as_ref().map(|paste| (paste.target, paste.revision));
+                STATE.with_borrow_mut(|state| state.paste = paste);
+                if send_file
+                    && let Some((target, revision)) = expected
+                    && (!active(target, revision) || !send(&paste_keys()))
+                {
+                    STATE.with_borrow_mut(|state| {
+                        state.paste.as_mut().unwrap().deadline = Instant::now()
+                    });
+                }
+            }
+            if STATE.with_borrow(|state| state.lookup.is_none() && state.paste.is_none()) {
+                let _ = unsafe { KillTimer(window, TIMER) };
+            }
+        }
+        WM_RENDERFORMAT => {
+            let reader = unsafe { GetOpenClipboardWindow() }.unwrap_or_default();
+            let reader_root = unsafe { GetAncestor(reader, GA_ROOT) };
+            STATE.with_borrow_mut(|state| {
+                if let Some(paste) = &mut state.paste
+                    && paste.current.format as usize == w.0
+                    && paste.current.render()
+                {
+                    paste.sequence = unsafe { GetClipboardSequenceNumber() };
+                    paste.read = reader == paste.target.1 || reader_root == paste.target.0;
+                }
+            });
+        }
+        _ => return false,
+    }
+    true
+}
