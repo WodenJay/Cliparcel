@@ -8,7 +8,7 @@ use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 use windows::core::{HSTRING, w};
 
 #[path = "../../src/main.rs"]
-mod app;
+pub(super) mod app;
 
 const SANDBOX: &str = "CLIPARCEL_REPLACE_TEST_REGISTRY";
 
@@ -52,6 +52,7 @@ pub(super) fn main() -> ExitCode {
         }
         return exit;
     }
+    super::discover::portable();
     if std::env::args().any(|arg| arg == "--ignored" || arg == "--include-ignored") {
         exact_name_delivers_inline_and_restores_clipboard();
         println!("desktop_replace passed");
@@ -197,6 +198,29 @@ fn exact_name_delivers_inline_and_restores_clipboard() {
     assert_eq!(receiver.text(), "left:reviewRIGHT");
     assert_eq!(receiver.selection(), (11, 11));
     assert!(receiver.pastes().is_empty());
+
+    receiver.seed("prior", 0x1020_3040);
+    super::discover::exercise(&fixture.home, |name| {
+        receiver.reset();
+        let tabs = receiver.tabs();
+        let typed = format!("left:{name}RIGHT");
+        receiver.type_text(&format!(":{name}"));
+        receiver.wait(|| receiver.text() == typed);
+        receiver.tab();
+        receiver.wait(|| receiver.tabs() > tabs || receiver.pastes().len() == 2);
+        match receiver.pastes().as_slice() {
+            [] => {
+                assert_eq!(receiver.text(), typed);
+                None
+            }
+            [Paste::Text(manifest, None), Paste::Files(files)] => {
+                receiver.wait(|| receiver.clipboard_text().as_deref() == Some("prior"));
+                Some((manifest.clone(), files.clone()))
+            }
+            pastes => panic!("unexpected delivery: {pastes:?}"),
+        }
+    });
+    assert_eq!(receiver.submissions(), 0);
 }
 
 struct DesktopLock(HANDLE);

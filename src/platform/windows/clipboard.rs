@@ -43,7 +43,11 @@ impl Data {
         let files = Self::allocate(
             FILES,
             &[20, 0, 0, 0, 1],
-            inline.file.as_os_str().encode_wide().chain([0, 0]),
+            inline
+                .files
+                .iter()
+                .flat_map(|path| path.as_os_str().encode_wide().chain([0]))
+                .chain([0]),
         )?;
         Some((text, files))
     }

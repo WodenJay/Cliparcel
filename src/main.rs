@@ -3,7 +3,7 @@
 pub(crate) mod windows;
 
 #[cfg(any(windows, test))]
-mod replace;
+pub(crate) mod replace;
 #[cfg(any(windows, test))]
 mod skills;
 #[cfg(any(windows, test))]
