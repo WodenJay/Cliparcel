@@ -129,7 +129,12 @@ impl Receiver {
             }
             assert!(
                 Instant::now() < deadline,
-                "receiver timed out: {:?} {:?}",
+                "receiver timed out (stage {:?}, tabs {}): {:?} {:?}",
+                unsafe {
+                    FindWindowW(w!("Cliparcel.Tray.Window"), w!("Cliparcel"))
+                        .map(|hwnd| GetPropW(hwnd, w!("Cliparcel.Acceptance.Stage")))
+                },
+                self.tabs(),
                 self.text(),
                 self.pastes()
             );
