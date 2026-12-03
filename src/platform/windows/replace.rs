@@ -350,13 +350,16 @@ fn prepare() {
     let _ = std::thread::Builder::new().spawn(move || {
         let action = std::env::var_os("USERPROFILE").map_or(Some(Action::Pass), |home| {
             let home = PathBuf::from(home);
-            match trigger::decide(&prefix, super::super::skills::names(&home)) {
+            let skills = super::super::skills::snapshot(&home);
+            match trigger::decide(&prefix, skills.iter().map(|skill| &skill.name)) {
                 Decision::Pass => Some(Action::Pass),
                 Decision::Keep => Some(Action::Complete(String::new())),
                 Decision::Complete(suffix) => Some(Action::Complete(suffix)),
-                Decision::Replace => {
-                    super::super::replace::prepare(&home, &prefix).map(Action::Replace)
-                }
+                Decision::Replace => skills
+                    .iter()
+                    .find(|skill| skill.name == prefix)
+                    .and_then(super::super::replace::prepare)
+                    .map(Action::Replace),
             }
         });
         let _ = sender.send(action);
@@ -416,6 +419,7 @@ fn begin(window: HWND, lookup: Lookup, inline: Inline) {
         }
         return;
     }
+    drop(lock); // Windows commits the new clipboard sequence on close.
     let sequence = unsafe { GetClipboardSequenceNumber() };
     let paste = Paste {
         target: lookup.target,
@@ -427,7 +431,6 @@ fn begin(window: HWND, lookup: Lookup, inline: Inline) {
         read: false,
         deadline: Instant::now() + LIMIT,
     };
-    drop(lock);
     STATE.with_borrow_mut(|state| state.paste = Some(paste));
     let inputs: Vec<_> = (0..=lookup.name.len())
         .flat_map(|_| pair(VK_BACK))
@@ -462,10 +465,10 @@ fn advance(window: HWND, mut paste: Paste) -> Option<Paste> {
         && lock.publish_delayed(next.format)
     {
         paste.current = next;
+        drop(lock);
         paste.sequence = unsafe { GetClipboardSequenceNumber() };
         paste.read = false;
         paste.deadline = Instant::now() + LIMIT;
-        drop(lock);
         return Some(paste);
     }
     lock.restore(&mut paste.saved);
@@ -491,6 +494,11 @@ pub(super) fn can_quit() -> bool {
 
 pub(super) fn message(window: HWND, message: u32, w: WPARAM) -> bool {
     match message {
+        WM_DESTROYCLIPBOARD => {
+            // A new owner emptied the clipboard. Drop our obsolete transaction
+            // immediately, so another Tab need not wait for its deadline.
+            STATE.with_borrow_mut(|state| state.paste = None);
+        }
         READY => {
             prepare();
             unsafe { SetTimer(window, TIMER, 10, None) };

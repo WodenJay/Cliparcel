@@ -5,8 +5,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_LEFT};
 
 use super::{Paste, Receiver};
 
-fn install(home: &Path, name: &str) -> PathBuf {
-    let entry = home.join(format!(".agents/skills/{name}/SKILL.md"));
+fn install(home: &Path, root: &str, name: &str) -> PathBuf {
+    let entry = home.join(format!("{root}/skills/{name}/SKILL.md"));
     std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
     std::fs::write(&entry, name).unwrap();
     entry
@@ -26,7 +26,8 @@ pub(super) fn verify(home: &Path, receiver: &Receiver) {
     assert!(receiver.pastes().is_empty());
     assert_eq!(receiver.clipboard_text().as_deref(), Some("prior"));
 
-    install(home, "reviewer");
+    install(home, ".codex", "reviewer");
+    install(home, ".codex", "review");
     receiver.tab();
     receiver.wait(|| receiver.pastes().len() == 2);
     let manifest = r#"<skill name="review"><file path="SKILL.md"/></skill>"#;
@@ -45,7 +46,7 @@ pub(super) fn verify(home: &Path, receiver: &Receiver) {
     );
     receiver.wait(|| receiver.clipboard_text().as_deref() == Some("prior"));
 
-    install(home, "revised");
+    install(home, ".claude", "revised");
     receiver.reset();
     receiver.type_text(":rev");
     receiver.tab();

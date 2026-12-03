@@ -11,6 +11,7 @@ jobs:
     timeout-minutes: 45
     env:
       CLIPARCEL_ISOLATED_ACCEPTANCE: '1'
+      RUST_BACKTRACE: '1'
     steps:
       - uses: actions/checkout@v6
       - run: cargo fmt --all -- --check
