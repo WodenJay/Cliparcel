@@ -9,7 +9,7 @@ use windows::Win32::UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAn
 
 use super::super::{
     replace::{Archive, Delivery, PrepareError},
-    trigger::Candidate,
+    trigger::{self, Candidate, Decision},
 };
 
 use super::clipboard::{Clipboard, Data};
@@ -28,6 +28,7 @@ struct State {
     revision: u64,
     candidate: Candidate,
     tab: Option<(String, Target, u64)>,
+    tab_held: bool,
     lookup: Option<Lookup>,
     paste: Option<Paste>,
     retained_archives: Vec<(Instant, Archive)>,
@@ -46,15 +47,25 @@ impl State {
         }
     }
 
+    fn is_current(&self, target: Target, revision: u64) -> bool {
+        self.target == target && self.revision == revision
+    }
+
     fn cancel(&mut self) {
         self.candidate.clear();
         self.revision = self.revision.wrapping_add(1);
     }
 }
 
+enum Action {
+    Pass,
+    Complete(String), // An empty suffix keeps the current candidate unchanged.
+    Replace(Result<Delivery, PrepareError>),
+}
+
 struct Lookup {
-    result: Receiver<Result<Option<Delivery>, PrepareError>>,
-    trigger_len: usize,
+    result: Receiver<Action>,
+    name: String,
     target: Target,
     revision: u64,
 }
@@ -152,7 +163,7 @@ fn active(expected: Target, revision: u64) -> bool {
         && target() == expected
         && !modifiers()
         && !down(VK_SHIFT)
-        && STATE.with_borrow(|state| state.revision == revision)
+        && STATE.with_borrow(|state| state.is_current(expected, revision))
 }
 
 fn down(key: VIRTUAL_KEY) -> bool {
@@ -191,13 +202,8 @@ unsafe extern "system" fn focus_changed(
     _: u32,
     _: u32,
 ) {
-    let current = target();
-    STATE.with_borrow_mut(|state| {
-        if current != state.target {
-            state.cancel();
-            state.target = current;
-        }
-    });
+    // WinEvents are queued: focus may already be back at the original target.
+    STATE.with_borrow_mut(State::cancel);
 }
 
 unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -226,7 +232,7 @@ fn key(event: &KBDLLHOOKSTRUCT, message: u32) -> bool {
     let key = VIRTUAL_KEY(event.vkCode as u16);
     STATE.with_borrow_mut(|state| {
         if matches!(message, WM_KEYUP | WM_SYSKEYUP) {
-            if key == VK_TAB && state.tab.is_some() {
+            if key == VK_TAB && std::mem::take(&mut state.tab_held) {
                 if unsafe { PostMessageW(state.window, READY, WPARAM(0), LPARAM(0)) }.is_err() {
                     state.tab = None;
                 }
@@ -239,7 +245,7 @@ fn key(event: &KBDLLHOOKSTRUCT, message: u32) -> bool {
             state.cancel();
             state.target = current;
         }
-        if key == VK_TAB && state.tab.is_some() {
+        if key == VK_TAB && state.tab_held && !down(VK_SHIFT) {
             return true;
         }
         state.revision = state.revision.wrapping_add(1);
@@ -255,18 +261,33 @@ fn key(event: &KBDLLHOOKSTRUCT, message: u32) -> bool {
                     | VK_RMENU
                     | VK_LWIN
                     | VK_RWIN
+                    | VK_LEFT
+                    | VK_RIGHT
+                    | VK_UP
+                    | VK_DOWN
+                    | VK_HOME
+                    | VK_END
+                    | VK_PRIOR
+                    | VK_NEXT
+                    | VK_DELETE
+                    | VK_INSERT
             )
         {
             state.candidate.clear();
         } else if key == VK_TAB {
             if let Some(name) = state.candidate.tab()
                 && !down(VK_SHIFT)
+                && !state.closing
+                && state.tab.is_none()
                 && state.lookup.is_none()
                 && state.paste.is_none()
             {
                 state.tab = Some((name, current, state.revision));
+                state.tab_held = true;
                 return true;
             }
+        } else if key == VK_BACK {
+            state.candidate.backspace();
         } else if !matches!(key, VK_SHIFT | VK_LSHIFT | VK_RSHIFT) {
             if let Some(c) = character(event, current.0) {
                 state.candidate.typed(c);
@@ -357,22 +378,57 @@ fn prepare() {
     if !active(target, revision) {
         return;
     }
-    let trigger_len = name.len() + 1;
+    let prefix = name.clone();
     let (sender, result) = std::sync::mpsc::channel();
     let _ = std::thread::Builder::new().spawn(move || {
-        let delivery = std::env::var_os("USERPROFILE").map_or(Ok(None), |home| {
-            super::super::replace::prepare(&PathBuf::from(home), &name)
+        let action = std::env::var_os("USERPROFILE").map_or(Action::Pass, |home| {
+            let home = PathBuf::from(home);
+            let skills = super::super::skills::snapshot(&home);
+            match trigger::decide(&prefix, skills.iter().map(|skill| &skill.name)) {
+                Decision::Pass => Action::Pass,
+                Decision::Keep => Action::Complete(String::new()),
+                Decision::Complete(suffix) => Action::Complete(suffix),
+                Decision::Replace => skills
+                    .iter()
+                    .find(|skill| skill.name == prefix)
+                    .map_or(Action::Pass, |skill| {
+                        Action::Replace(super::super::replace::prepare(&home, skill))
+                    }),
+            }
         });
-        let _ = sender.send(delivery);
+        let _ = sender.send(action);
     });
     STATE.with_borrow_mut(|state| {
         state.lookup = Some(Lookup {
             result,
-            trigger_len,
+            name,
             target,
             revision,
         })
     });
+}
+
+fn complete(lookup: Lookup, suffix: &str) {
+    let inputs: Vec<_> = suffix
+        .encode_utf16()
+        .flat_map(|unit| {
+            [false, true].map(|up| {
+                let mut event = input(VIRTUAL_KEY(0), up);
+                unsafe {
+                    event.Anonymous.ki.wScan = unit;
+                    event.Anonymous.ki.dwFlags |= KEYEVENTF_UNICODE;
+                }
+                event
+            })
+        })
+        .collect();
+    if active(lookup.target, lookup.revision) && (inputs.is_empty() || send(&inputs)) {
+        STATE.with_borrow_mut(|state| {
+            if state.is_current(lookup.target, lookup.revision) {
+                state.candidate.resume(lookup.name, suffix);
+            }
+        });
+    }
 }
 
 fn begin(window: HWND, lookup: Lookup, delivery: Delivery) -> Option<()> {
@@ -416,7 +472,7 @@ fn begin(window: HWND, lookup: Lookup, delivery: Delivery) -> Option<()> {
         deadline: Instant::now() + LIMIT,
     };
     STATE.with_borrow_mut(|state| state.paste = Some(paste));
-    let inputs: Vec<_> = (0..lookup.trigger_len)
+    let inputs: Vec<_> = (0..=lookup.name.len())
         .flat_map(|_| pair(VK_BACK))
         .chain(paste_keys())
         .collect();
@@ -458,20 +514,17 @@ fn advance(window: HWND, paste: &mut Paste) -> bool {
     false
 }
 
-// A reader may still have the clipboard open when stop is requested. Keep the
-// owner alive so the timer can restore the snapshot as soon as it is released.
+// Let the timer finish queued preparation and restore the clipboard on shutdown.
+// Exiting while the worker writes an archive would skip its temp-dir cleanup.
 pub(super) fn can_quit() -> bool {
     STATE.with_borrow_mut(|state| {
         state.closing = true;
         state.cancel();
         state.tab = None;
-        state.lookup = None;
         if let Some(paste) = &mut state.paste {
             paste.deadline = Instant::now();
-            false
-        } else {
-            state.retained_archives.is_empty()
         }
+        state.lookup.is_none() && state.paste.is_none() && state.retained_archives.is_empty()
     })
 }
 
@@ -493,16 +546,17 @@ pub(super) fn message(window: HWND, message: u32, w: WPARAM) -> bool {
         WM_TIMER if w.0 == TIMER => {
             if let Some(lookup) = STATE.with_borrow_mut(|state| state.lookup.take()) {
                 match lookup.result.try_recv() {
-                    Ok(Ok(Some(delivery))) => {
+                    Ok(Action::Replace(Ok(delivery))) => {
                         let zip = matches!(delivery, Delivery::Zip(_));
                         if begin(window, lookup, delivery).is_none() && zip {
                             report(Failure::ZipDispatch);
                         }
                     }
-                    Ok(Err(error)) if active(lookup.target, lookup.revision) => {
+                    Ok(Action::Replace(Err(error))) if active(lookup.target, lookup.revision) => {
                         report(Failure::Preparation(error));
                     }
-                    Ok(Ok(None)) | Err(TryRecvError::Disconnected)
+                    Ok(Action::Complete(suffix)) => complete(lookup, &suffix),
+                    Ok(Action::Pass) | Err(TryRecvError::Disconnected)
                         if active(lookup.target, lookup.revision) =>
                     {
                         send(&pair(VK_TAB));
@@ -574,4 +628,21 @@ pub(super) fn message(window: HWND, message: u32, w: WPARAM) -> bool {
         _ => return false,
     }
     true
+}
+
+#[test]
+fn delayed_lookup_is_stale_after_cancellation_or_target_change() {
+    let original = HWND::default();
+    let other = HWND(std::ptr::dangling_mut());
+    let mut state = State {
+        target: (original, original),
+        ..Default::default()
+    };
+    let (target, revision) = (state.target, state.revision);
+    assert!(state.is_current(target, revision));
+    state.target = (original, other);
+    assert!(!state.is_current(target, revision));
+    state.cancel();
+    state.target = target;
+    assert!(!state.is_current(target, revision));
 }

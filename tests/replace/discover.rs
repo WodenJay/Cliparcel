@@ -36,22 +36,22 @@ pub(super) fn portable() {
     archive_modes(&home.0);
     let home = Home::new();
     exercise(&home.0, |name| {
-        super::replace::prepare(&home.0, name)
-            .unwrap()
-            .map(|delivery| {
-                let super::replace::Delivery::Inline(inline) = delivery else {
-                    panic!("expected inline delivery");
-                };
-                let files = inline
-                    .files
-                    .into_iter()
-                    .map(|path| {
-                        let bytes = std::fs::read(&path).unwrap();
-                        (path, bytes)
-                    })
-                    .collect();
-                (inline.manifest, files)
+        let skills = super::skills::snapshot(&home.0);
+        let skill = skills.iter().find(|skill| skill.name == name)?;
+        let super::replace::Delivery::Inline(inline) =
+            super::replace::prepare(&home.0, skill).unwrap()
+        else {
+            panic!("expected inline delivery");
+        };
+        let files = inline
+            .files
+            .into_iter()
+            .map(|path| {
+                let bytes = std::fs::read(&path).unwrap();
+                (path, bytes)
             })
+            .collect();
+        Some((inline.manifest, files))
     });
 }
 
@@ -60,12 +60,12 @@ fn archive_modes(home: &Path) {
 
     let root = home.join(".agents/skills/review");
     archive_fixture(&root);
-    assert!(matches!(
-        prepare(home, "review"),
-        Ok(Some(Delivery::Inline(_)))
-    ));
+    let skills = super::skills::snapshot(home);
+    let skill = skills.iter().find(|skill| skill.name == "review").unwrap();
+    let delivery = || prepare(home, skill);
+    assert!(matches!(delivery(), Ok(Delivery::Inline(_))));
     let config = write(home, ".cliparcel/config.toml", b"default_mode = 'zip'\n");
-    let Delivery::Zip(archive) = prepare(home, "review").unwrap().unwrap() else {
+    let Delivery::Zip(archive) = delivery().unwrap() else {
         panic!("expected ZIP delivery");
     };
     let path = archive.path();
@@ -79,15 +79,9 @@ fn archive_modes(home: &Path) {
         "default_mode = 'zip'\n[skills.review]\nmode = 'inline'\n",
     )
     .unwrap();
-    assert!(matches!(
-        prepare(home, "review"),
-        Ok(Some(Delivery::Inline(_)))
-    ));
+    assert!(matches!(delivery(), Ok(Delivery::Inline(_))));
     std::fs::write(&config, "[skills.review]\nmode = 'zip'\n").unwrap();
-    assert!(matches!(
-        prepare(home, "review"),
-        Ok(Some(Delivery::Zip(_)))
-    ));
+    assert!(matches!(delivery(), Ok(Delivery::Zip(_))));
     for invalid in [
         "[",
         "default_mode = 'unknown'",
@@ -95,18 +89,11 @@ fn archive_modes(home: &Path) {
         "defaut_mode = 'zip'",
     ] {
         std::fs::write(&config, invalid).unwrap();
-        assert!(matches!(
-            prepare(home, "review"),
-            Err(PrepareError::Configuration(_))
-        ));
+        assert!(matches!(delivery(), Err(PrepareError::Configuration(_))));
     }
     std::fs::remove_file(&config).unwrap();
     std::fs::create_dir(&config).unwrap();
-    assert!(matches!(
-        prepare(home, "review"),
-        Err(PrepareError::Configuration(_))
-    ));
-    assert!(matches!(prepare(home, "unknown"), Ok(None)));
+    assert!(matches!(delivery(), Err(PrepareError::Configuration(_))));
 }
 
 pub(super) fn archive_fixture(root: &Path) {

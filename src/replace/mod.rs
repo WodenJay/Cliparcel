@@ -47,17 +47,7 @@ pub(crate) struct Inline {
     pub(crate) files: Vec<PathBuf>,
 }
 
-pub(crate) fn prepare(home: &Path, name: &str) -> Result<Option<Delivery>, PrepareError> {
-    let Some(skill) = super::skills::snapshot(home)
-        .into_iter()
-        .find(|skill| skill.name == name)
-    else {
-        return Ok(None);
-    };
-    prepare_skill(home, &skill).map(Some)
-}
-
-fn prepare_skill(home: &Path, skill: &Skill) -> Result<Delivery, PrepareError> {
+pub(crate) fn prepare(home: &Path, skill: &Skill) -> Result<Delivery, PrepareError> {
     let mode = config::mode(home, &skill.name).map_err(PrepareError::Configuration)?;
     let prepare = || {
         let entries = skill.entries()?;

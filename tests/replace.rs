@@ -7,7 +7,7 @@ mod replace;
 #[path = "../src/skills/mod.rs"]
 mod skills;
 #[cfg(windows)]
-use scenario::app::replace;
+use scenario::app::{replace, skills};
 
 #[cfg(windows)]
 #[path = "replace/scenario.rs"]

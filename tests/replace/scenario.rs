@@ -23,6 +23,9 @@ enum Paste {
 mod receiver;
 use receiver::Receiver;
 
+#[path = "prefix.rs"]
+mod prefix;
+
 struct Fixture {
     home: PathBuf,
     registry: HSTRING,
@@ -198,6 +201,8 @@ fn exact_name_delivers_inline_and_restores_clipboard() {
     assert_eq!(receiver.text(), "left:reviewRIGHT");
     assert_eq!(receiver.selection(), (11, 11));
     assert!(receiver.pastes().is_empty());
+
+    prefix::verify(&fixture.home, &receiver);
 
     receiver.seed("prior", 0x1020_3040);
     super::discover::exercise(&fixture.home, |name| {
