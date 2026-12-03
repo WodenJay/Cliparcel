@@ -23,6 +23,10 @@ impl Archive {
     pub(crate) fn path(&self) -> PathBuf {
         self.directory.path().join(&self.filename)
     }
+
+    pub(crate) fn into_directory(self) -> TempDir {
+        self.directory
+    }
 }
 
 #[derive(Debug)]
@@ -45,9 +49,14 @@ impl std::fmt::Display for PrepareError {
 pub(crate) struct Inline {
     pub(crate) manifest: String,
     pub(crate) files: Vec<PathBuf>,
+    pub(crate) directory: TempDir,
 }
 
-pub(crate) fn prepare(home: &Path, skill: &Skill) -> Result<Delivery, PrepareError> {
+pub(crate) fn prepare(
+    home: &Path,
+    skill: &Skill,
+    open: impl Fn(&Path) -> io::Result<File>,
+) -> Result<Delivery, PrepareError> {
     let mode = config::mode(home, &skill.name).map_err(PrepareError::Configuration)?;
     let prepare = || {
         let entries = skill.entries()?;
@@ -61,13 +70,8 @@ pub(crate) fn prepare(home: &Path, skill: &Skill) -> Result<Delivery, PrepareErr
             ));
         }
         match mode {
-            config::Mode::Inline => inline(skill, entries).map(Delivery::Inline).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Skill path is not valid XML text",
-                )
-            }),
-            config::Mode::Zip => archive(skill, entries).map(Delivery::Zip),
+            config::Mode::Inline => inline(skill, entries, open).map(Delivery::Inline),
+            config::Mode::Zip => archive(skill, entries, open).map(Delivery::Zip),
         }
     };
     prepare().map_err(match mode {
@@ -76,7 +80,11 @@ pub(crate) fn prepare(home: &Path, skill: &Skill) -> Result<Delivery, PrepareErr
     })
 }
 
-fn archive(skill: &Skill, entries: Vec<Entry>) -> io::Result<Archive> {
+fn archive(
+    skill: &Skill,
+    entries: Vec<Entry>,
+    open: impl Fn(&Path) -> io::Result<File>,
+) -> io::Result<Archive> {
     let archive = Archive {
         directory: tempfile::Builder::new().prefix("cliparcel-").tempdir()?,
         filename: format!("{}.zip", skill.name),
@@ -92,7 +100,7 @@ fn archive(skill: &Skill, entries: Vec<Entry>) -> io::Result<Archive> {
         if entry.is_dir {
             zip.add_directory(name, options)?;
         } else {
-            let mut file = fs::File::open(skill.path.join(entry.relative))?;
+            let mut file = open(&entry.resolved)?;
             zip.start_file(
                 name,
                 options.large_file(file.metadata()?.len() >= u32::MAX.into()),
@@ -112,29 +120,42 @@ fn relative_name(path: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn inline(skill: &Skill, entries: Vec<Entry>) -> Option<Inline> {
+fn inline(
+    skill: &Skill,
+    entries: Vec<Entry>,
+    open: impl Fn(&Path) -> io::Result<File>,
+) -> io::Result<Inline> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Skill path is not valid XML text",
+        )
+    };
+    let directory = tempfile::Builder::new().prefix("cliparcel-").tempdir()?;
+    let root = directory.path().join(&skill.name);
     let mut files = Vec::new();
     for entry in entries {
         if !entry.is_dir {
-            files.push((
-                relative_name(&entry.relative)?,
-                skill.path.join(entry.relative),
-            ));
+            let path = root.join(&entry.relative);
+            fs::create_dir_all(path.parent().unwrap())?;
+            io::copy(&mut open(&entry.resolved)?, &mut File::create_new(&path)?)?;
+            files.push((relative_name(&entry.relative).ok_or_else(invalid)?, path));
         }
     }
     files.sort_by(|a, b| (a.0 != "SKILL.md", &a.0).cmp(&(b.0 != "SKILL.md", &b.0)));
     let mut manifest = String::from("<skill name=\"");
-    attribute(&mut manifest, &skill.name)?;
+    attribute(&mut manifest, &skill.name).ok_or_else(invalid)?;
     manifest.push_str("\">");
     for (path, _) in &files {
         manifest.push_str("<file path=\"");
-        attribute(&mut manifest, path)?;
+        attribute(&mut manifest, path).ok_or_else(invalid)?;
         manifest.push_str("\"/>");
     }
     manifest.push_str("</skill>");
-    Some(Inline {
+    Ok(Inline {
         manifest,
         files: files.into_iter().map(|(_, file)| file).collect(),
+        directory,
     })
 }
 

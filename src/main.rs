@@ -43,8 +43,10 @@ To stop it, run cliparcel stop or right-click Cliparcel in the Windows notificat
 area and choose Quit. Look in the overflow area if the icon is hidden.
 
 In your message, type a colon and a Skill name, such as :review, then press Tab.
-Tab completes a partial name first. On an exact match it replaces the trigger;
-you still decide when to send the message.
+Use 1–64 lowercase ASCII letters, digits, or hyphens for the name.
+Tab replaces an exact match. Otherwise it adds only the characters shared by all
+matching names, or leaves the name unchanged when they share no more characters.
+An unknown name leaves Tab available to the focused app. You decide when to send.
 
 Set delivery mode in %USERPROFILE%\\.cliparcel\\config.toml. Cliparcel reads it
 on each replace. Without a setting, inline pastes a manifest and the files.
@@ -56,11 +58,12 @@ Use \"zip\" to paste one archive instead. Per-Skill mode overrides default_mode:
 
 Invalid configuration leaves the trigger and clipboard unchanged.
 
-From a source checkout, run the Windows lifecycle check with Cliparcel stopped.
-The check uses no mouse or keyboard input.
-
 Examples:
   cliparcel start
+
+Verification:
+  From a source checkout with Cliparcel stopped, run the Windows lifecycle check.
+  The check uses no mouse or keyboard input.
   cargo test --test lifecycle -- --ignored";
 
 const STOP_HELP: &str = "Stop the background instance and remove its tray icon.

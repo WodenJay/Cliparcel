@@ -132,7 +132,15 @@ impl Clipboard {
 
     pub(super) fn publish_delayed(&self, format: u32) -> bool {
         unsafe {
-            if EmptyClipboard().is_err() {
+            let excluded = RegisterClipboardFormatW(windows::core::w!(
+                "ExcludeClipboardContentFromMonitorProcessing"
+            ));
+            let Some(mut marker) =
+                Data::allocate(excluded, &[1], std::iter::empty()).filter(|_| excluded != 0)
+            else {
+                return false;
+            };
+            if EmptyClipboard().is_err() || !marker.render() {
                 return false;
             }
             // Successful registration of delayed data also returns a NULL handle.

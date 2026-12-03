@@ -19,13 +19,16 @@ pub(crate) struct Skill {
 }
 
 pub(crate) fn snapshot(home: &Path) -> Vec<Skill> {
+    let Ok(home) = home.canonicalize() else {
+        return Vec::new();
+    };
     let mut skills = BTreeMap::new();
     // Keep the first installation: root order, singular before plural, then sorted DFS.
     for location in LOCATIONS {
         for spelling in ["skill", "skills"] {
             let path = home.join(location).join(spelling);
-            if let Ok(root) = path.canonicalize() {
-                discover(&path, &root, true, &mut skills);
+            if path.canonicalize().is_ok_and(|root| root == path) {
+                discover(&path, &path, true, &mut skills);
             }
         }
     }
@@ -36,7 +39,9 @@ pub(crate) fn snapshot(home: &Path) -> Vec<Skill> {
 }
 
 fn discover(path: &Path, resolved: &Path, descend: bool, skills: &mut BTreeMap<String, PathBuf>) {
-    let Ok(entries) = children(path) else { return };
+    let Ok(entries) = children(resolved) else {
+        return;
+    };
     if entries.iter().any(|entry| {
         entry.file_name() == ENTRY
             && entry
@@ -45,11 +50,9 @@ fn discover(path: &Path, resolved: &Path, descend: bool, skills: &mut BTreeMap<S
                 .is_ok_and(|entry| entry.starts_with(resolved) && entry.is_file())
     }) {
         if let Some(name) = path.file_name().and_then(|name| name.to_str())
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && super::trigger::valid_name(name)
         {
-            skills.entry(name.into()).or_insert_with(|| path.into());
+            skills.entry(name.into()).or_insert_with(|| resolved.into());
         }
         return;
     }
@@ -80,12 +83,16 @@ fn children(path: &Path) -> io::Result<Vec<fs::DirEntry>> {
 pub(crate) struct Entry {
     pub(crate) relative: PathBuf,
     pub(crate) is_dir: bool,
+    pub(crate) resolved: PathBuf,
 }
 
 impl Skill {
     // Keep empty directories for archive preparation. Paths are logical, not resolved aliases.
     pub(crate) fn entries(&self) -> io::Result<Vec<Entry>> {
-        let root = self.path.canonicalize()?;
+        let root = self.path.clone();
+        if root.canonicalize()? != root {
+            return Err(io::Error::other("Skill installation moved"));
+        }
         let mut entries = Vec::new();
         collect(
             &self.path,
@@ -121,14 +128,16 @@ fn collect(
             result.push(Entry {
                 relative: relative.clone(),
                 is_dir: true,
+                resolved: resolved.clone(),
             });
-            ancestors.push(resolved);
-            collect(&path, &relative, root, ancestors, result)?;
+            ancestors.push(resolved.clone());
+            collect(&resolved, &relative, root, ancestors, result)?;
             ancestors.pop();
         } else if metadata.is_file() {
             result.push(Entry {
                 relative,
                 is_dir: false,
+                resolved,
             });
         }
     }

@@ -6,6 +6,10 @@ mod replace;
 #[cfg(not(windows))]
 #[path = "../src/skills/mod.rs"]
 mod skills;
+#[cfg(not(windows))]
+#[path = "../src/trigger/mod.rs"]
+#[allow(dead_code)]
+mod trigger;
 #[cfg(windows)]
 use scenario::app::{replace, skills};
 

@@ -52,8 +52,35 @@ impl Capsules {
         Ok(Self { sender, thread })
     }
 
-    pub(crate) fn show(&self, target: HWND, text: &'static str) {
-        let monitor = unsafe { MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST) };
+    pub(crate) fn show(
+        &self,
+        foreground: HWND,
+        focus: HWND,
+        caret: Option<(HWND, RECT)>,
+        text: &'static str,
+    ) {
+        let monitor = unsafe {
+            if let Some((window, rect)) = caret {
+                let mut point = POINT {
+                    x: rect.left,
+                    y: rect.bottom,
+                };
+                if ClientToScreen(window, &mut point).as_bool() {
+                    MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST)
+                } else {
+                    MonitorFromWindow(focus, MONITOR_DEFAULTTONEAREST)
+                }
+            } else {
+                MonitorFromWindow(
+                    if focus.is_invalid() {
+                        foreground
+                    } else {
+                        focus
+                    },
+                    MONITOR_DEFAULTTONEAREST,
+                )
+            }
+        };
         let _ = self.sender.force_send(Notice {
             monitor: monitor.0 as usize,
             text,

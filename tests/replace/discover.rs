@@ -31,15 +31,24 @@ fn write(home: &Path, path: &str, bytes: &[u8]) -> PathBuf {
     path
 }
 
+#[cfg(windows)]
+use super::scenario::app::windows::replace::open_skill_file;
+
+#[cfg(not(windows))]
+fn open_skill_file(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
 pub(super) fn portable() {
     let home = Home::new();
     archive_modes(&home.0);
+    selected_installation(&Home::new().0);
     let home = Home::new();
     exercise(&home.0, |name| {
         let skills = super::skills::snapshot(&home.0);
         let skill = skills.iter().find(|skill| skill.name == name)?;
         let super::replace::Delivery::Inline(inline) =
-            super::replace::prepare(&home.0, skill).unwrap()
+            super::replace::prepare(&home.0, skill, open_skill_file).unwrap()
         else {
             panic!("expected inline delivery");
         };
@@ -51,8 +60,32 @@ pub(super) fn portable() {
                 (path, bytes)
             })
             .collect();
+        drop(inline.directory);
         Some((inline.manifest, files))
     });
+}
+
+fn selected_installation(home: &Path) {
+    use super::replace::{Delivery, prepare};
+
+    let original = write(home, "original/SKILL.md", b"original");
+    let replacement = write(home, "replacement/SKILL.md", b"replacement");
+    let link = home.join(".agents/skills/retarget");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    link_dir(&link, original.parent().unwrap());
+    let skills = super::skills::snapshot(home);
+    let skill = skills
+        .iter()
+        .find(|skill| skill.name == "retarget")
+        .unwrap();
+    std::fs::rename(&link, link.with_file_name("elsewhere")).unwrap();
+    link_dir(&link, replacement.parent().unwrap());
+    let Delivery::Inline(inline) = prepare(home, skill, open_skill_file).unwrap() else {
+        panic!("expected inline delivery");
+    };
+    assert_eq!(std::fs::read(&inline.files[0]).unwrap(), b"original");
+    std::fs::write(&original, b"subsequent edit").unwrap();
+    assert_eq!(std::fs::read(&inline.files[0]).unwrap(), b"original");
 }
 
 fn archive_modes(home: &Path) {
@@ -62,7 +95,7 @@ fn archive_modes(home: &Path) {
     archive_fixture(&root);
     let skills = super::skills::snapshot(home);
     let skill = skills.iter().find(|skill| skill.name == "review").unwrap();
-    let delivery = || prepare(home, skill);
+    let delivery = || prepare(home, skill, open_skill_file);
     assert!(matches!(delivery(), Ok(Delivery::Inline(_))));
     let config = write(home, ".cliparcel/config.toml", b"default_mode = 'zip'\n");
     let Delivery::Zip(archive) = delivery().unwrap() else {
@@ -71,7 +104,7 @@ fn archive_modes(home: &Path) {
     let path = archive.path();
     assert_eq!(path.file_name().unwrap(), "review.zip");
     check_archive(&std::fs::read(&path).unwrap());
-    drop(archive);
+    drop(archive.into_directory());
     assert!(!path.exists());
 
     std::fs::write(
@@ -93,6 +126,13 @@ fn archive_modes(home: &Path) {
     }
     std::fs::remove_file(&config).unwrap();
     std::fs::create_dir(&config).unwrap();
+    assert!(matches!(delivery(), Err(PrepareError::Configuration(_))));
+    std::fs::remove_dir(&config).unwrap();
+    std::fs::remove_dir(config.parent().unwrap()).unwrap();
+    std::fs::write(config.parent().unwrap(), "not a directory").unwrap();
+    assert!(matches!(delivery(), Err(PrepareError::Configuration(_))));
+    std::fs::remove_file(config.parent().unwrap()).unwrap();
+    link_dir(config.parent().unwrap(), &home.join("nonexistent"));
     assert!(matches!(delivery(), Err(PrepareError::Configuration(_))));
 }
 
@@ -174,8 +214,18 @@ pub(super) fn exercise(home: &Path, mut deliver: impl FnMut(&str) -> Option<Deli
             r#"<file path="z.txt"/></skill>"#,
         )
     );
+    let paths = files
+        .iter()
+        .map(|(path, bytes)| {
+            let root = path
+                .ancestors()
+                .find(|path| path.file_name().is_some_and(|name| name == "packet"))
+                .unwrap();
+            (linked.join(path.strip_prefix(root).unwrap()), bytes.clone())
+        })
+        .collect::<Vec<_>>();
     assert_eq!(
-        files,
+        paths,
         [
             (linked.join("SKILL.md"), b"edited".to_vec()),
             (linked.join("A & 'B'/bytes.bin"), vec![0, 255, 1]),
@@ -199,6 +249,14 @@ pub(super) fn exercise(home: &Path, mut deliver: impl FnMut(&str) -> Option<Deli
     assert_single(deliver("pi-only"), "pi-only", b"pi");
     write(home, ".claude/unrelated/ignored/SKILL.md", b"not searched");
     assert!(deliver("ignored").is_none());
+    write(
+        home,
+        "unrelated/hidden-from-collection/SKILL.md",
+        b"not searched",
+    );
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    link_dir(&home.join(".claude/skills"), home);
+    assert!(deliver("hidden-from-collection").is_none());
 }
 
 fn assert_single(delivery: Option<Delivery>, name: &str, bytes: &[u8]) {

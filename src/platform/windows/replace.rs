@@ -8,7 +8,7 @@ use windows::Win32::System::DataExchange::*;
 use windows::Win32::UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
 
 use super::super::{
-    replace::{Archive, Delivery, PrepareError},
+    replace::{Delivery, PrepareError},
     trigger::{self, Candidate, Decision},
     ui::Capsules,
 };
@@ -18,9 +18,15 @@ use super::clipboard::{Clipboard, Data};
 const READY: u32 = WM_APP + 2;
 const TIMER: usize = 1;
 const OUR_INPUT: usize = 0x4350_4152;
-const LIMIT: Duration = Duration::from_secs(2);
+const LIMIT: Duration = Duration::from_secs(8);
 
-type Target = (HWND, HWND);
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Target {
+    foreground: HWND,
+    focus: HWND,
+}
+
+type Caret = (HWND, RECT);
 
 #[derive(Default)]
 struct State {
@@ -28,24 +34,20 @@ struct State {
     target: Target,
     revision: u64,
     candidate: Candidate,
-    tab: Option<(String, Target, u64)>,
+    tab: Option<Lookup>,
     tab_held: bool,
     lookup: Option<Lookup>,
     paste: Option<Paste>,
-    retained_archives: Vec<(Instant, Archive)>,
+    retained_files: Vec<tempfile::TempDir>,
     closing: bool,
     capsules: Option<Capsules>,
 }
 
 impl State {
     fn retire(&mut self, paste: Paste) {
-        // CF_HDROP transfers paths, not contents. Keep exposed files after
-        // clipboard release so the receiver has time to open them.
-        if paste.archive_exposed
-            && let Some(archive) = paste.archive
-        {
-            self.retained_archives
-                .push((Instant::now() + LIMIT, archive));
+        // CF_HDROP transfers paths, not contents. Keep files until tray shutdown.
+        if paste.files_exposed {
+            self.retained_files.push(paste.directory);
         }
     }
 
@@ -60,7 +62,6 @@ impl State {
 }
 
 enum Action {
-    Pass,
     Complete(String), // An empty suffix keeps the current candidate unchanged.
     Replace(Result<Delivery, PrepareError>),
 }
@@ -70,6 +71,13 @@ struct Lookup {
     name: String,
     target: Target,
     revision: u64,
+    caret: Option<Caret>,
+}
+
+impl Lookup {
+    fn active(&self) -> bool {
+        active(self.target, self.revision) && caret(self.target) == self.caret
+    }
 }
 
 struct Paste {
@@ -78,10 +86,12 @@ struct Paste {
     saved: Vec<Data>,
     current: Data,
     next: Option<Data>,
-    archive: Option<Archive>,
-    archive_exposed: bool,
+    directory: tempfile::TempDir,
+    zip: bool,
+    files_exposed: bool,
     sequence: u32,
     read: bool,
+    dispatched: bool,
     deadline: Instant,
 }
 
@@ -134,8 +144,14 @@ impl Drop for Listener {
             let _ = UnhookWinEvent(self.2);
             let _ = UnhookWinEvent(self.3);
         }
-        let (window, paste, capsules) = STATE
-            .with_borrow_mut(|state| (state.window, state.paste.take(), state.capsules.take()));
+        let (window, paste, capsules, _files) = STATE.with_borrow_mut(|state| {
+            (
+                state.window,
+                state.paste.take(),
+                state.capsules.take(),
+                std::mem::take(&mut state.retained_files),
+            )
+        });
         if let Some(mut paste) = paste
             && let Some(lock) = Clipboard::open(window)
             && owned(window, paste.sequence)
@@ -148,24 +164,30 @@ impl Drop for Listener {
     }
 }
 
+fn gui_info(window: HWND) -> Option<GUITHREADINFO> {
+    let thread = unsafe { GetWindowThreadProcessId(window, None) };
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    (thread != 0 && unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok()).then_some(info)
+}
+
 fn target() -> Target {
-    unsafe {
-        let window = GetForegroundWindow();
-        let thread = GetWindowThreadProcessId(window, None);
-        let mut info = GUITHREADINFO {
-            cbSize: size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        if thread != 0 && GetGUIThreadInfo(thread, &mut info).is_ok() {
-            (window, info.hwndFocus)
-        } else {
-            (HWND::default(), HWND::default())
-        }
-    }
+    let foreground = unsafe { GetForegroundWindow() };
+    gui_info(foreground).map_or_else(Target::default, |info| Target {
+        foreground,
+        focus: info.hwndFocus,
+    })
+}
+
+fn caret(target: Target) -> Option<Caret> {
+    let info = gui_info(target.foreground)?;
+    (!info.hwndCaret.is_invalid()).then_some((info.hwndCaret, info.rcCaret))
 }
 
 fn active(expected: Target, revision: u64) -> bool {
-    !expected.1.is_invalid()
+    !expected.focus.is_invalid()
         && target() == expected
         && !modifiers()
         && !down(VK_SHIFT)
@@ -255,7 +277,7 @@ fn key(event: &KBDLLHOOKSTRUCT, message: u32) -> bool {
             return true;
         }
         state.revision = state.revision.wrapping_add(1);
-        if current.1.is_invalid()
+        if current.focus.is_invalid()
             || modifiers()
             || matches!(
                 key,
@@ -288,14 +310,23 @@ fn key(event: &KBDLLHOOKSTRUCT, message: u32) -> bool {
                 && state.lookup.is_none()
                 && state.paste.is_none()
             {
-                state.tab = Some((name, current, state.revision));
-                state.tab_held = true;
-                return true;
+                let initial_caret = caret(current);
+                if let Some(result) = resolve(&name) {
+                    state.tab = Some(Lookup {
+                        name,
+                        target: current,
+                        revision: state.revision,
+                        caret: initial_caret,
+                        result,
+                    });
+                    state.tab_held = true;
+                    return true;
+                }
             }
         } else if key == VK_BACK {
             state.candidate.backspace();
         } else if !matches!(key, VK_SHIFT | VK_LSHIFT | VK_RSHIFT) {
-            if let Some(c) = character(event, current.0) {
+            if let Some(c) = character(event, current.foreground) {
                 state.candidate.typed(c);
             } else {
                 state.candidate.clear();
@@ -368,47 +399,62 @@ fn report(target: Target, failure: Failure) {
                 state.capsules = Capsules::start().ok();
             }
             if let Some(capsules) = &state.capsules {
-                capsules.show(target.0, text);
+                capsules.show(target.foreground, target.focus, caret(target), text);
             }
         }
     });
 }
 
-fn prepare() {
-    let Some((name, target, revision)) = STATE.with_borrow_mut(|state| state.tab.take()) else {
-        return;
-    };
-    if !active(target, revision) {
-        return;
-    }
-    let prefix = name.clone();
+fn resolve(name: &str) -> Option<Receiver<Action>> {
+    let home = PathBuf::from(std::env::var_os("USERPROFILE")?);
+    let prefix = name.to_owned();
+    let (resolved, decision) = std::sync::mpsc::sync_channel(0);
     let (sender, result) = std::sync::mpsc::channel();
-    let _ = std::thread::Builder::new().spawn(move || {
-        let action = std::env::var_os("USERPROFILE").map_or(Action::Pass, |home| {
-            let home = PathBuf::from(home);
+    std::thread::Builder::new()
+        .spawn(move || {
             let skills = super::super::skills::snapshot(&home);
-            match trigger::decide(&prefix, skills.iter().map(|skill| &skill.name)) {
-                Decision::Pass => Action::Pass,
+            let decision = trigger::decide(&prefix, skills.iter().map(|skill| &skill.name));
+            if decision == Decision::Pass || resolved.send(()).is_err() {
+                return;
+            }
+            let action = match decision {
                 Decision::Keep => Action::Complete(String::new()),
                 Decision::Complete(suffix) => Action::Complete(suffix),
-                Decision::Replace => skills
-                    .iter()
-                    .find(|skill| skill.name == prefix)
-                    .map_or(Action::Pass, |skill| {
-                        Action::Replace(super::super::replace::prepare(&home, skill))
-                    }),
-            }
-        });
-        let _ = sender.send(action);
-    });
-    STATE.with_borrow_mut(|state| {
-        state.lookup = Some(Lookup {
-            result,
-            name,
-            target,
-            revision,
+                Decision::Replace => {
+                    let skill = skills.iter().find(|skill| skill.name == prefix).unwrap();
+                    Action::Replace(super::super::replace::prepare(
+                        &home,
+                        skill,
+                        open_skill_file,
+                    ))
+                }
+                Decision::Pass => unreachable!(),
+            };
+            let _ = sender.send(action);
         })
-    });
+        .ok()?;
+    // Keep the original Tab in order on a miss or a slow discovery probe.
+    decision.recv_timeout(Duration::from_millis(35)).ok()?;
+    Some(result)
+}
+
+pub(crate) fn open_skill_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_DOS};
+
+    let file = std::fs::File::open(path)?;
+    let mut buffer = vec![0; 32768];
+    let count = unsafe {
+        GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut buffer, VOLUME_NAME_DOS)
+    } as usize;
+    if count == 0
+        || count >= buffer.len()
+        || std::path::Path::new(&std::ffi::OsString::from_wide(&buffer[..count])) != path
+    {
+        return Err(std::io::Error::other("Skill file moved"));
+    }
+    Ok(file)
 }
 
 fn complete(lookup: Lookup, suffix: &str) {
@@ -425,7 +471,7 @@ fn complete(lookup: Lookup, suffix: &str) {
             })
         })
         .collect();
-    if active(lookup.target, lookup.revision) && (inputs.is_empty() || send(&inputs)) {
+    if lookup.active() && (inputs.is_empty() || send(&inputs)) {
         STATE.with_borrow_mut(|state| {
             if state.is_current(lookup.target, lookup.revision) {
                 state.candidate.resume(lookup.name, suffix);
@@ -434,58 +480,95 @@ fn complete(lookup: Lookup, suffix: &str) {
     }
 }
 
-fn begin(window: HWND, lookup: Lookup, delivery: Delivery) -> Option<()> {
-    if !active(lookup.target, lookup.revision) {
-        return Some(());
+fn stage(window: HWND, lookup: &Lookup, delivery: Delivery) -> Result<Option<Paste>, ()> {
+    if !lookup.active() {
+        return Ok(None);
     }
-    let (current, next, archive) = match delivery {
+    let zip = matches!(delivery, Delivery::Zip(_));
+    let (current, next, directory) = match delivery {
         Delivery::Inline(inline) => (
-            Data::text(&inline.manifest)?,
-            Some(Data::files(&inline.files)?),
-            None,
+            Data::text(&inline.manifest).ok_or(())?,
+            Some(Data::files(&inline.files).ok_or(())?),
+            inline.directory,
         ),
-        Delivery::Zip(archive) => (Data::files(&[archive.path()])?, None, Some(archive)),
+        Delivery::Zip(archive) => (
+            Data::files(&[archive.path()]).ok_or(())?,
+            None,
+            archive.into_directory(),
+        ),
     };
-    let lock = Clipboard::open(window)?;
-    let mut saved = lock.snapshot()?;
-    if !active(lookup.target, lookup.revision) {
-        return Some(());
+    let lock = Clipboard::open(window).ok_or(())?;
+    let mut saved = lock.snapshot().ok_or(())?;
+    if !lookup.active() {
+        return Ok(None);
     }
     if !lock.publish_delayed(current.format) {
         if unsafe { GetClipboardOwner() } == Ok(window) {
             lock.restore(&mut saved);
         }
-        return None;
+        return Err(());
     }
     drop(lock); // Windows commits the new clipboard sequence on close.
     let sequence = unsafe { GetClipboardSequenceNumber() };
-    let paste = Paste {
+    Ok(Some(Paste {
         target: lookup.target,
         revision: lookup.revision,
         saved,
         current,
         next,
-        archive,
-        archive_exposed: false,
+        directory,
+        zip,
+        files_exposed: false,
         sequence,
         read: false,
+        dispatched: false,
         deadline: Instant::now() + LIMIT,
+    }))
+}
+
+fn begin(window: HWND, lookup: Lookup, delivery: Delivery) -> Result<(), ()> {
+    let Some(paste) = stage(window, &lookup, delivery)? else {
+        return Ok(());
     };
+    let sequence = paste.sequence;
     STATE.with_borrow_mut(|state| state.paste = Some(paste));
     let inputs: Vec<_> = (0..=lookup.name.len())
         .flat_map(|_| pair(VK_BACK))
         .chain(paste_keys())
         .collect();
-    let is_active = active(lookup.target, lookup.revision);
-    if !is_active || !owned(window, sequence) || !send(&inputs) {
-        STATE.with_borrow_mut(|state| state.paste.as_mut().unwrap().deadline = Instant::now());
-        return (!is_active).then_some(());
+    let is_active = lookup.active();
+    if is_active && dispatch(window, sequence, &inputs) {
+        return Ok(());
     }
-    Some(())
+    expire();
+    if is_active { Err(()) } else { Ok(()) }
+}
+
+fn dispatch(window: HWND, sequence: u32, inputs: &[INPUT]) -> bool {
+    if !owned(window, sequence) {
+        return false;
+    }
+    let staged = STATE.with_borrow_mut(|state| {
+        state.paste.as_mut().is_some_and(|paste| {
+            paste.dispatched = true;
+            true
+        })
+    });
+    staged && send(inputs)
+}
+
+fn expire() {
+    STATE.with_borrow_mut(|state| {
+        if let Some(paste) = &mut state.paste {
+            paste.deadline = Instant::now();
+        }
+    });
 }
 
 fn advance(window: HWND, paste: &mut Paste) -> bool {
-    let expired = Instant::now() >= paste.deadline;
+    let expired = Instant::now() >= paste.deadline
+        || target() != paste.target
+        || !STATE.with_borrow(|state| state.is_current(paste.target, paste.revision));
     if !paste.read && !expired {
         return true;
     }
@@ -505,6 +588,7 @@ fn advance(window: HWND, paste: &mut Paste) -> bool {
         drop(lock);
         paste.sequence = unsafe { GetClipboardSequenceNumber() };
         paste.read = false;
+        paste.dispatched = false;
         paste.deadline = Instant::now() + LIMIT;
         return true;
     }
@@ -518,11 +602,14 @@ pub(super) fn can_quit() -> bool {
     STATE.with_borrow_mut(|state| {
         state.closing = true;
         state.cancel();
-        state.tab = None;
+        if let Some(tab) = state.tab.take() {
+            state.lookup = Some(tab);
+            unsafe { SetTimer(state.window, TIMER, 10, None) };
+        }
         if let Some(paste) = &mut state.paste {
             paste.deadline = Instant::now();
         }
-        state.lookup.is_none() && state.paste.is_none() && state.retained_archives.is_empty()
+        state.lookup.is_none() && state.paste.is_none()
     })
 }
 
@@ -538,7 +625,11 @@ pub(super) fn message(window: HWND, message: u32, w: WPARAM) -> bool {
             });
         }
         READY => {
-            prepare();
+            STATE.with_borrow_mut(|state| {
+                if let Some(tab) = state.tab.take() {
+                    state.lookup = Some(tab);
+                }
+            });
             unsafe { SetTimer(window, TIMER, 10, None) };
         }
         WM_TIMER if w.0 == TIMER => {
@@ -547,19 +638,14 @@ pub(super) fn message(window: HWND, message: u32, w: WPARAM) -> bool {
                     Ok(Action::Replace(Ok(delivery))) => {
                         let zip = matches!(delivery, Delivery::Zip(_));
                         let target = lookup.target;
-                        if begin(window, lookup, delivery).is_none() && zip {
+                        if begin(window, lookup, delivery).is_err() && zip {
                             report(target, Failure::ZipDispatch);
                         }
                     }
-                    Ok(Action::Replace(Err(error))) if active(lookup.target, lookup.revision) => {
+                    Ok(Action::Replace(Err(error))) if lookup.active() => {
                         report(lookup.target, Failure::Preparation(error));
                     }
                     Ok(Action::Complete(suffix)) => complete(lookup, &suffix),
-                    Ok(Action::Pass) | Err(TryRecvError::Disconnected)
-                        if active(lookup.target, lookup.revision) =>
-                    {
-                        send(&pair(VK_TAB));
-                    }
                     Err(TryRecvError::Empty) => {
                         STATE.with_borrow_mut(|state| state.lookup = Some(lookup))
                     }
@@ -583,24 +669,12 @@ pub(super) fn message(window: HWND, message: u32, w: WPARAM) -> bool {
                 STATE.with_borrow_mut(|state| state.paste = paste);
                 if send_file
                     && let Some((target, revision, sequence)) = expected
-                    && (!active(target, revision)
-                        || !owned(window, sequence)
-                        || !send(&paste_keys()))
+                    && (!active(target, revision) || !dispatch(window, sequence, &paste_keys()))
                 {
-                    STATE.with_borrow_mut(|state| {
-                        state.paste.as_mut().unwrap().deadline = Instant::now()
-                    });
+                    expire();
                 }
             }
-            if STATE.with_borrow_mut(|state| {
-                let now = Instant::now();
-                state
-                    .retained_archives
-                    .retain(|(deadline, _)| *deadline > now);
-                state.lookup.is_none()
-                    && state.paste.is_none()
-                    && state.retained_archives.is_empty()
-            }) {
+            if STATE.with_borrow(|state| state.lookup.is_none() && state.paste.is_none()) {
                 let _ = unsafe { KillTimer(window, TIMER) };
                 if STATE.with_borrow(|state| state.closing) {
                     unsafe { PostQuitMessage(0) };
@@ -612,13 +686,23 @@ pub(super) fn message(window: HWND, message: u32, w: WPARAM) -> bool {
             let reader_root = unsafe { GetAncestor(reader, GA_ROOT) };
             let failed = STATE.with_borrow_mut(|state| {
                 if let Some(paste) = &mut state.paste
+                    && paste.dispatched
                     && paste.current.format as usize == w.0
                 {
+                    // An identified observer must not consume the delayed render.
+                    let expected_reader = if reader.is_invalid() {
+                        target() == paste.target && state.revision == paste.revision
+                    } else {
+                        reader == paste.target.focus || reader_root == paste.target.foreground
+                    };
+                    if !expected_reader {
+                        return None;
+                    }
                     if paste.current.render() {
                         paste.sequence = unsafe { GetClipboardSequenceNumber() };
-                        paste.read = reader == paste.target.1 || reader_root == paste.target.0;
-                        paste.archive_exposed = paste.archive.is_some();
-                    } else if paste.archive.is_some() && !paste.archive_exposed {
+                        paste.read = true;
+                        paste.files_exposed |= paste.current.format == super::clipboard::FILES;
+                    } else if paste.zip && !paste.files_exposed {
                         paste.deadline = Instant::now();
                         return Some(paste.target);
                     }
@@ -639,12 +723,15 @@ fn delayed_lookup_is_stale_after_cancellation_or_target_change() {
     let original = HWND::default();
     let other = HWND(std::ptr::dangling_mut());
     let mut state = State {
-        target: (original, original),
+        target: Target {
+            foreground: original,
+            focus: original,
+        },
         ..Default::default()
     };
     let (target, revision) = (state.target, state.revision);
     assert!(state.is_current(target, revision));
-    state.target = (original, other);
+    state.target.focus = other;
     assert!(!state.is_current(target, revision));
     state.cancel();
     state.target = target;

@@ -1,11 +1,11 @@
 const MAX_NAME_LEN: usize = 64;
 
-fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_NAME_LEN
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_NAME_LEN && name.bytes().all(name_byte)
+}
+
+fn name_byte(byte: u8) -> bool {
+    matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-')
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -55,7 +55,7 @@ impl Candidate {
     pub(crate) fn typed(&mut self, c: char) {
         match c {
             ':' => self.0 = Some(String::new()),
-            'a'..='z' | '0'..='9' | '-' => match &mut self.0 {
+            c if c.is_ascii() && name_byte(c as u8) => match &mut self.0 {
                 Some(name) if name.len() < MAX_NAME_LEN => name.push(c),
                 _ => self.clear(),
             },

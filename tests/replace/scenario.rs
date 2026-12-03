@@ -5,7 +5,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::*;
 use windows::Win32::System::{DataExchange::CountClipboardFormats, Registry::*, Threading::*};
-use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+use windows::Win32::UI::{
+    Input::KeyboardAndMouse::{VK_TAB, VK_X},
+    WindowsAndMessaging::FindWindowW,
+};
 use windows::core::{HSTRING, w};
 
 #[path = "../../src/main.rs"]
@@ -144,23 +147,27 @@ fn exact_name_delivers_inline_and_restores_clipboard() {
     receiver.seed("prior", 0x1020_3040);
 
     receiver.type_text(":unknown");
-    receiver.tab();
-    receiver.wait(|| receiver.tabs() == 1);
-    assert_eq!(receiver.text(), "left:unknownRIGHT");
+    receiver.keys(&[VK_TAB, VK_X]);
+    receiver.wait(|| receiver.tabs() == 1 && receiver.text() == "left:unknownxRIGHT");
     receiver.reset();
 
     let manifest = r#"<skill name="review"><file path="SKILL.md"/></skill>"#;
     receiver.type_text(":review");
     receiver.wait(|| receiver.text() == "left:reviewRIGHT");
+    receiver.anonymous_paste(true, Duration::from_millis(2300));
     receiver.tab();
     receiver.wait(|| receiver.pastes().len() == 2);
-    assert_eq!(
-        receiver.pastes(),
-        [
-            Paste::Text(manifest.into(), None),
-            Paste::Files(vec![(entry, original.to_vec())])
-        ]
-    );
+    receiver.anonymous_paste(false, Duration::ZERO);
+    let pastes = receiver.pastes();
+    let [Paste::Text(text, None), Paste::Files(files)] = pastes.as_slice() else {
+        panic!("expected manifest followed by files: {pastes:?}");
+    };
+    assert_eq!(text, manifest);
+    let [(path, bytes)] = files.as_slice() else {
+        panic!("expected SKILL.md");
+    };
+    assert!(path.ends_with("review/SKILL.md"));
+    assert_eq!(bytes, original);
     assert_eq!(receiver.text(), format!("left{manifest}RIGHT"));
     assert_eq!(
         receiver.selection(),
@@ -202,6 +209,18 @@ fn exact_name_delivers_inline_and_restores_clipboard() {
     assert_eq!(receiver.text(), "left:reviewRIGHT");
     assert_eq!(receiver.selection(), (11, 11));
     assert!(receiver.pastes().is_empty());
+
+    receiver.reset();
+    receiver.move_caret_during_snapshot();
+    receiver.type_text(":review");
+    receiver.wait(|| receiver.text() == "left:reviewRIGHT");
+    receiver.tab();
+    receiver.wait(|| receiver.snapshot_attempted() && receiver.selection() == (0, 0));
+    let until = Instant::now() + Duration::from_millis(300);
+    receiver.wait(|| Instant::now() >= until);
+    assert_eq!(receiver.text(), "left:reviewRIGHT");
+    assert!(receiver.pastes().is_empty());
+    assert_eq!(receiver.clipboard_text().as_deref(), Some("untouched"));
 
     prefix::verify(&fixture.home, &receiver);
 
@@ -263,7 +282,12 @@ fn configured_delivery(fixture: &Fixture, receiver: &Receiver) {
         receiver.pastes().pop(),
         Some(Paste::Text("prior".into(), Some(0x1020_3040)))
     );
-    receiver.wait(|| !path.exists());
+    let until = Instant::now() + Duration::from_millis(2300);
+    receiver.wait(|| Instant::now() >= until);
+    assert_eq!(std::fs::read(path).unwrap(), *bytes);
+    fixture.cli("stop");
+    assert!(!path.exists());
+    fixture.cli("start");
 
     std::fs::write(
         &config,
@@ -323,15 +347,16 @@ fn configured_delivery(fixture: &Fixture, receiver: &Receiver) {
     replace_review();
     receiver.wait(|| receiver.ignored_paste());
     assert_eq!(receiver.text(), "leftRIGHT");
-    receiver.type_text("x");
     let check = || {
         assert_eq!(receiver.capsule(), None);
         assert!(receiver.pastes().is_empty());
     };
     receiver.wait(|| {
         check();
-        receiver.text() == "leftxRIGHT" && receiver.clipboard_text().as_deref() == Some("prior")
+        receiver.clipboard_text().as_deref() == Some("prior")
     });
+    receiver.type_text("x");
+    receiver.wait(|| receiver.text() == "leftxRIGHT");
     let until = Instant::now() + Duration::from_millis(300);
     receiver.wait(|| {
         check();

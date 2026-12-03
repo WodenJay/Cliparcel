@@ -1,6 +1,6 @@
 mod autostart;
 mod clipboard;
-mod replace;
+pub(crate) mod replace;
 
 use std::os::windows::ffi::OsStrExt;
 use std::time::{Duration, Instant};

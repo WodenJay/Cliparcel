@@ -25,6 +25,9 @@ struct Observations {
     snapshot_attempted: bool,
     ignore_next_paste: bool,
     ignored_paste: bool,
+    anonymous_paste: bool,
+    next_paste_delay: Duration,
+    move_caret_during_snapshot: bool,
 }
 thread_local! { static OBSERVED: RefCell<Observations> = RefCell::default(); }
 
@@ -123,7 +126,7 @@ impl Receiver {
     }
 
     pub(super) fn wait(&self, predicate: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + Duration::from_secs(12);
         loop {
             unsafe {
                 let mut message = MSG::default();
@@ -223,6 +226,21 @@ impl Receiver {
         read_text()
     }
 
+    pub(super) fn anonymous_paste(&self, anonymous: bool, delay: Duration) {
+        OBSERVED.with_borrow_mut(|state| {
+            state.anonymous_paste = anonymous;
+            state.next_paste_delay = delay;
+        });
+    }
+
+    pub(super) fn move_caret_during_snapshot(&self) {
+        self.seed_unrenderable_format();
+        OBSERVED.with_borrow_mut(|state| {
+            state.snapshot_attempted = false;
+            state.move_caret_during_snapshot = true;
+        });
+    }
+
     pub(super) fn replace_clipboard_during_next_paste(&self) {
         OBSERVED.with_borrow_mut(|state| state.copy_during_paste = true);
     }
@@ -303,7 +321,14 @@ unsafe extern "system" fn edit_proc(
 ) -> LRESULT {
     unsafe {
         if message == WM_RENDERFORMAT && w.0 == unrenderable_format() as usize {
-            OBSERVED.with_borrow_mut(|state| state.snapshot_attempted = true);
+            let move_caret = OBSERVED.with_borrow_mut(|state| {
+                state.snapshot_attempted = true;
+                std::mem::take(&mut state.move_caret_during_snapshot)
+            });
+            if move_caret {
+                SendMessageW(edit, EM_SETSEL, WPARAM(0), LPARAM(0));
+                write_data(unrenderable_format(), b"rendered");
+            }
             return LRESULT(0);
         }
         if message == WM_KEYDOWN && w.0 == VK_TAB.0 as usize {
@@ -347,7 +372,23 @@ unsafe extern "system" fn edit_proc(
 }
 
 fn receive(edit: HWND) -> Paste {
-    let Some(_lock) = Open::clipboard(edit) else {
+    let (anonymous, delay) = OBSERVED.with_borrow_mut(|state| {
+        (
+            state.anonymous_paste,
+            std::mem::take(&mut state.next_paste_delay),
+        )
+    });
+    if !delay.is_zero() {
+        {
+            let _observer = Open::clipboard(unsafe { GetDesktopWindow() }).unwrap();
+            assert!(
+                read_text().is_none(),
+                "unrelated reader consumed the delayed render"
+            );
+        }
+        std::thread::sleep(delay);
+    }
+    let Some(_lock) = Open::clipboard(if anonymous { HWND::default() } else { edit }) else {
         return Paste::Unreadable;
     };
     let observed = if let Some(text) = read_text() {
@@ -427,13 +468,19 @@ fn put(text: &str, number: u32) {
             (TEXT, text.as_slice()),
             (number_format(), &number.to_le_bytes()),
         ] {
-            let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).unwrap();
-            let dest = GlobalLock(memory).cast::<u8>();
-            assert!(!dest.is_null());
-            dest.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
-            let _ = GlobalUnlock(memory);
-            SetClipboardData(format, HANDLE(memory.0)).unwrap();
+            write_data(format, bytes);
         }
+    }
+}
+
+fn write_data(format: u32, bytes: &[u8]) {
+    unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).unwrap();
+        let dest = GlobalLock(memory).cast::<u8>();
+        assert!(!dest.is_null());
+        dest.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        let _ = GlobalUnlock(memory);
+        SetClipboardData(format, HANDLE(memory.0)).unwrap();
     }
 }
 

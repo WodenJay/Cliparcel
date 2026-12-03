@@ -27,7 +27,14 @@ struct SkillConfig {
 }
 
 pub(super) fn mode(home: &Path, name: &str) -> Result<Mode, String> {
-    let path = home.join(".cliparcel/config.toml");
+    let parent = home.join(".cliparcel");
+    match parent.symlink_metadata() {
+        Ok(_) if parent.is_dir() => {}
+        Ok(_) => return Err(format!("{} is not a directory", parent.display())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Mode::default()),
+        Err(error) => return Err(error.to_string()),
+    }
+    let path = parent.join("config.toml");
     let config: Config = match fs::read_to_string(&path) {
         Ok(text) => toml::from_str(&text).map_err(|error| error.to_string())?,
         Err(error)

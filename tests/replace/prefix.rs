@@ -19,6 +19,7 @@ pub(super) fn verify(home: &Path, receiver: &Receiver) {
     receiver.type_text(":rex");
     receiver.keys(&[VK_BACK]);
     receiver.type_text("v");
+    receiver.wait(|| receiver.text() == "请用:revRIGHT");
     receiver.tab();
     receiver.wait(|| receiver.text() == "请用:reviewRIGHT");
     assert_eq!(receiver.selection(), (9, 9));
@@ -34,21 +35,22 @@ pub(super) fn verify(home: &Path, receiver: &Receiver) {
     assert_eq!(receiver.text(), format!("请用{manifest}RIGHT"));
     let caret = 2 + manifest.len() as u32;
     assert_eq!(receiver.selection(), (caret, caret));
-    assert_eq!(
-        receiver.pastes(),
-        [
-            Paste::Text(manifest.into(), None),
-            Paste::Files(vec![(
-                home.join(".agents/skills/review/SKILL.md"),
-                b"# Original review\n".to_vec()
-            )]),
-        ]
-    );
+    let pastes = receiver.pastes();
+    let [Paste::Text(text, None), Paste::Files(files)] = pastes.as_slice() else {
+        panic!("expected manifest and files: {pastes:?}");
+    };
+    assert_eq!(text, manifest);
+    let [(path, bytes)] = files.as_slice() else {
+        panic!("expected SKILL.md");
+    };
+    assert!(path.ends_with("review/SKILL.md"));
+    assert_eq!(bytes, b"# Original review\n");
     receiver.wait(|| receiver.clipboard_text().as_deref() == Some("prior"));
 
     install(home, ".claude", "revised");
     receiver.reset();
     receiver.type_text(":rev");
+    receiver.wait(|| receiver.text() == "left:revRIGHT");
     receiver.tab();
     receiver.wait(|| receiver.text() == "left:reviRIGHT");
     receiver.tab();
