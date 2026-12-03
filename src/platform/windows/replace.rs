@@ -436,6 +436,11 @@ pub(super) fn can_quit() -> bool {
 
 pub(super) fn message(window: HWND, message: u32, w: WPARAM) -> bool {
     match message {
+        WM_DESTROYCLIPBOARD => {
+            // A new owner emptied the clipboard. Drop our obsolete transaction
+            // immediately, so another Tab need not wait for its deadline.
+            STATE.with_borrow_mut(|state| state.paste = None);
+        }
         READY => {
             prepare();
             unsafe { SetTimer(window, TIMER, 10, None) };
